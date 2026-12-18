@@ -1,10 +1,10 @@
-# Frank
+# Frank (File Repository for Archival Network Knowledge)
 
 **Shared memory and skills for all your AI agents.**
 
-Connect any MCP-compatible agent—cloud or local—to the same vault, so what one agent learns about you and your projects, and the reusable skills you curate, every other agent can use.
+Connect any AI agent over MCP so they all share the same memories, context, and reusable skills.
 
-Run it **in your own Cloudflare account** (fits in the free tier) or **100% locally** on your machine with Ollama, LM Studio, or `llama-server`. Same web dashboard either way.
+Run it **in your own Cloudflare account** (fits in the free tier) or **100% locally** on your machine with Ollama, LM Studio, or `llama-server`.
 
 [Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Architecture](ARCHITECTURE.md)
 
