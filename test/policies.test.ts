@@ -29,10 +29,15 @@ describe("private areas and per-app OAuth grant policies", () => {
     const w = createWorker();
     await w.h.vault.setApprovalMode("auto", "ui");
 
-    // Create a private "health" area and a shared "work" area via the dashboard API
+    // Create a private "health" area and a shared "frank-memory" area via the dashboard API
     const createPriv = await w.api("/areas", "POST", { name: "health", description: "Personal medical records", private: true });
     expect(createPriv.status).toBe(200);
     expect(await createPriv.json()).toMatchObject({ ok: true, name: "health", private: true });
+
+    // Owner can edit an area's description directly via PATCH /api/areas/:name
+    const patchDesc = await w.api("/areas/health", "PATCH", { description: "Personal medical history, medications, and labs" });
+    expect(patchDesc.status).toBe(200);
+    expect(await patchDesc.json()).toMatchObject({ ok: true, name: "health", description: "Personal medical history, medications, and labs" });
 
     const createShared = await w.api("/areas", "POST", { name: "frank-memory", description: "Frank project", private: false });
     expect(createShared.status).toBe(200);

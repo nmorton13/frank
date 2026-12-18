@@ -21,8 +21,8 @@ import {
   labelArea as labelMemoryArea, labelAreasInBackground, listAreas as queryAreas,
   markAreaSummaryDirty as markAreaDirty, mergeArea as doMergeArea, promoteAreas as doPromoteAreas,
   refreshAreaSummary as doRefreshAreaSummary,
-  relabelAreas as doRelabelAreas, removeArea as doRemoveArea, setAreaPrivate as doSetAreaPrivate,
-  setMemoryArea as doSetMemoryArea,
+  relabelAreas as doRelabelAreas, removeArea as doRemoveArea, setAreaDescription as doSetAreaDescription,
+  setAreaPrivate as doSetAreaPrivate, setMemoryArea as doSetMemoryArea,
   summarizeAreas as doSummarizeAreas, unblockArea as doUnblockArea, undoAreaRun as doUndoAreaRun,
   writeArea as doWriteArea,
 } from "./vault/areas";
@@ -79,6 +79,7 @@ export class MemoryVault extends DurableObject<Env> {
   }
   async createArea(input: { name: string; description?: string; private?: boolean }, actor = "ui") { return doCreateArea(this.areaDeps(), input, actor); }
   async setAreaPrivate(name: string, isPrivate: boolean, actor = "ui") { return doSetAreaPrivate(this.sql, name, isPrivate, actor); }
+  async setAreaDescription(name: string, description: string, actor = "ui") { return doSetAreaDescription(this.areaDeps(), name, description, actor); }
   async refreshAreaSummary(name: string, actor = "ui", opts?: { refreshDescription?: boolean; excludeAreas?: string[] }) {
     if (opts?.excludeAreas?.length) {
       const n = normalizeArea(name);

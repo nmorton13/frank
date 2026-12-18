@@ -150,9 +150,21 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   }
   if ((r = p.match(/^\/areas\/([\w-]+)$/)) && m === "PATCH") {
     const b = await body();
-    if (typeof b.private !== "boolean") return json({ ok: false, error: "private boolean is required" }, 400);
-    const res = await vault.setAreaPrivate(r[1], b.private, "ui");
-    return json(res, res.ok ? 200 : 400);
+    const hasPriv = typeof b.private === "boolean";
+    const hasDesc = typeof b.description === "string";
+    if (!hasPriv && !hasDesc) return json({ ok: false, error: "provide private (boolean) or description (string)" }, 400);
+    let last: { ok: boolean; error?: string } & Record<string, unknown> = { ok: true };
+    if (hasPriv) {
+      const res = await vault.setAreaPrivate(r[1], b.private, "ui");
+      if (!res.ok) return json(res, 400);
+      last = { ...last, ...res };
+    }
+    if (hasDesc) {
+      const res = await vault.setAreaDescription(r[1], b.description, "ui");
+      if (!res.ok) return json(res, 400);
+      last = { ...last, ...res };
+    }
+    return json(last);
   }
   if ((r = p.match(/^\/areas\/([\w-]+)\/summarize$/)) && m === "POST") return json(await vault.refreshAreaSummary(r[1], "ui"));
   if ((r = p.match(/^\/areas\/([\w-]+)\/merge$/)) && m === "POST") return json(await vault.mergeArea(r[1], String((await body()).into ?? ""), "ui"));

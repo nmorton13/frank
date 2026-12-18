@@ -344,6 +344,18 @@ export function setAreaPrivate(sql: SqlStorage, name: string, isPrivate: boolean
   return { ok: true, name: n, private: Boolean(next) };
 }
 
+export async function setAreaDescription(deps: AreaDeps, name: string, description: string, actor = "ui") {
+  const n = normalizeArea(name);
+  const row = n ? deps.sql.exec(`SELECT name FROM areas WHERE name = ?`, n).toArray()[0] : undefined;
+  if (!row) return { ok: false, error: `no area named ${name}` };
+  const desc = description.replace(/\r?\n/g, " ").trim().slice(0, 240);
+  // Clear embedding so describeAreas re-embeds the new description on the next alarm without overwriting it.
+  deps.sql.exec(`UPDATE areas SET description = ?, embedding = NULL WHERE name = ?`, desc, n);
+  audit(deps.sql, "area_description", null, actor, { name: n });
+  await deps.scheduleAlarm();
+  return { ok: true, name: n, description: desc };
+}
+
 export async function setMemoryArea(
   deps: AreaDeps,
   id: string,

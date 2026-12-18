@@ -143,8 +143,9 @@
       <h2>Areas</h2>
       <p class="meta" style="margin-top:0">Each memory can belong to an area: a project or part of your life. Areas are created and filled automatically; large areas also maintain a living summary used by agent recall. Click a memory's area chip to change it; your choice is never changed automatically. <b>Private</b> areas stay hidden from all connected apps unless explicitly allowed under Settings → Connected apps.</p>
       <div class="row" style="margin-bottom:.75rem">
-        <input id="new_area_name" placeholder="New area name (e.g. health)…" style="flex:1;min-width:180px">
-        <label class="row meta"><input type="checkbox" id="new_area_private"> Private (hidden from apps by default)</label>
+        <input id="new_area_name" placeholder="New area name (e.g. health)…" style="width:14rem">
+        <input id="new_area_desc" placeholder="Description (optional, e.g. Personal medical history, meds, labs)…" maxlength="240" style="flex:1;min-width:200px">
+        <label class="row meta"><input type="checkbox" id="new_area_private"> Private</label>
         <button class="p sm" onclick="createAreaUi()">Create area</button>
       </div>
       <div id="areas" class="muted">Loading…</div>
@@ -711,11 +712,12 @@ async function loadAreas() {
     '<b>' + esc(a.name) + '</b>' + (a.private ? '<span class="pill st-proposed">private</span>' : '') +
     '<span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +
     '<button class="sm" data-action="toggle-area-private" data-arg="' + (a.private ? "0" : "1") + '">' + (a.private ? "Make shared" : "Make private") + '</button>' +
+    '<button class="sm" data-action="edit-area-desc">Edit description</button>' +
     (a.memories >= 5 ? '<button class="sm" data-action="refresh-summary">Refresh summary</button>' : '') +
     '<button class="sm" data-action="rename-area">Rename</button>' +
     (allAreas.length > 1 ? '<button class="sm" data-action="merge-area">Merge into…</button>' : '') +
     '<button class="d sm" data-action="remove-area">Remove</button></div>' +
-    '<div class="meta">' + esc(a.description || "Description pending.") + (a.aliases.length ? ' · also called: ' + a.aliases.map(esc).join(", ") : '') +
+    '<div class="meta area-desc">' + esc(a.description || "Description pending.") + (a.aliases.length ? ' · also called: ' + a.aliases.map(esc).join(", ") : '') +
     (a.private ? ' · hidden from apps unless allowed in Settings → Connected apps' : '') + '</div>' +
     (a.summary ? '<div class="summary-box"><div class="meta" style="margin-bottom:.25rem">Living summary · updated ' + fmt(a.summary_updated_at) + (a.summary_dirty ? ' (refresh queued)' : '') + '</div>' + esc(a.summary) + '</div>' : '') +
     '</div>').join("")
@@ -727,9 +729,26 @@ async function loadAreas() {
 async function createAreaUi() {
   const name = $("new_area_name").value.trim();
   if (!name) return toast("Enter an area name");
+  const description = $("new_area_desc").value.trim();
   const isPrivate = $("new_area_private").checked;
-  const r = await call("/areas", "POST", { name, private: isPrivate });
-  if (r.ok) { $("new_area_name").value = ""; $("new_area_private").checked = false; toast("Created area " + r.name + (r.private ? " (private)" : "")); await loadAreas(); loadApps(); }
+  const r = await call("/areas", "POST", { name, description, private: isPrivate });
+  if (r.ok) { $("new_area_name").value = ""; $("new_area_desc").value = ""; $("new_area_private").checked = false; toast("Created area " + r.name + (r.private ? " (private)" : "")); await loadAreas(); loadApps(); }
+}
+function editAreaDesc(name, card) {
+  const el = card || document.querySelector('[data-area="' + CSS.escape(name) + '"]');
+  const slot = el?.querySelector(".area-desc");
+  if (!slot) return;
+  const cur = allAreas.find((a) => a.name === name)?.description || "";
+  slot.innerHTML = '<div class="row" style="margin-top:.3rem"><input class="desc-in" maxlength="240" style="flex:1" placeholder="One-line description of what belongs in this area…"><button class="p sm desc-save">Save</button><button class="sm desc-cancel">Cancel</button></div>';
+  const input = slot.querySelector(".desc-in");
+  input.value = cur; input.focus(); input.select();
+  const save = async () => {
+    const r = await call("/areas/" + encodeURIComponent(name), "PATCH", { description: input.value.trim() });
+    if (r.ok) { toast("Description updated"); loadAreas(); }
+  };
+  slot.querySelector(".desc-save").onclick = save;
+  slot.querySelector(".desc-cancel").onclick = () => loadAreas();
+  input.onkeydown = (e) => { if (e.key === "Escape") loadAreas(); else if (e.key === "Enter") save(); };
 }
 async function toggleAreaPrivate(name, isPrivate) {
   const r = await call("/areas/" + encodeURIComponent(name), "PATCH", { private: isPrivate });
@@ -1137,6 +1156,7 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "toggle-area-private": if (area) toggleAreaPrivate(area, arg === "1"); break;
+    case "edit-area-desc": if (area) editAreaDesc(area, areaCard); break;
     case "refresh-summary": if (area) refreshSummary(area); break;
     case "rename-area": if (area) renameArea(area, areaCard); break;
     case "merge-area": if (area) mergeArea(area, areaCard); break;
