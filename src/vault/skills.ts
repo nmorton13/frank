@@ -4,6 +4,7 @@ import {
   findSkillMatch, looksLikeSecret, MAX_SKILL_CONTENT_LEN, MAX_SKILL_DESC_LEN,
   MAX_SKILL_NAME_LEN, MAX_SKILL_REASON_LEN, normalizeSkillSlug, SkillStatus,
 } from "../helpers";
+import { renameSkillInPolicies } from "./policies";
 import { audit, newId, now } from "./types";
 
 export interface Skill {
@@ -108,8 +109,21 @@ export function getSkillById(sql: SqlStorage, id: string): Skill | null {
   return hydrateSkill(sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE id = ?`, id).toArray()[0]);
 }
 
-export function getActiveSkillByQuery(sql: SqlStorage, query: string): { skill: Skill | null; suggestions: ActiveSkillSummary[] } {
-  const summaries = listActiveSkillSummaries(sql);
+export function getActiveSkillBySlug(sql: SqlStorage, slug: string): Skill | null {
+  const norm = normalizeSkillSlug(slug);
+  if (!norm) return null;
+  return hydrateSkill(
+    sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active' AND enabled = 1`, norm).toArray()[0],
+  );
+}
+
+export function getActiveSkillByQuery(
+  sql: SqlStorage,
+  query: string,
+  opts: { denySlugs?: string[] } = {},
+): { skill: Skill | null; suggestions: ActiveSkillSummary[] } {
+  const denied = new Set(opts.denySlugs ?? []);
+  const summaries = listActiveSkillSummaries(sql).filter((s) => !denied.has(s.slug));
   const { exact, suggestions } = findSkillMatch(summaries, query);
   return { skill: exact ? getSkillById(sql, exact.id) : null, suggestions };
 }
@@ -157,9 +171,13 @@ export function proposeSkill(
   sql: SqlStorage,
   input: { slug?: string; name?: string; description: string; content: string; reason?: string; source?: string | null; source_url?: string | null },
   actor = "mcp",
+  opts: { denySlugs?: string[] } = {},
 ) {
   const v = validateSkillFields(input);
   if ("error" in v) return { ok: false as const, error: v.error };
+  if (opts.denySlugs?.length && opts.denySlugs.includes(v.slug)) {
+    return { ok: false as const, error: "skill not permitted for this app" };
+  }
   if (looksLikeSecret(v.content) || looksLikeSecret(v.description)) {
     audit(sql, "skill_secret_reject", null, actor, { slug: v.slug });
     return { ok: false as const, rejected: "secret" as const, error: "Skill looks like it contains a secret or credential and was not stored." };
@@ -219,6 +237,7 @@ export function updateSkill(
     `UPDATE skills SET slug = ?, name = ?, description = ?, content = ?, enabled = ?, source_url = ?, updated_at = ? WHERE id = ?`,
     v.slug, v.name, v.description, v.content, enabled, sourceUrl, t, id,
   );
+  if (v.slug !== cur.slug) renameSkillInPolicies(sql, cur.slug, v.slug);
   audit(sql, "skill_update", id, actor, { slug: v.slug, enabled: Boolean(enabled) });
   return { ok: true as const, skill: getSkillById(sql, id)! };
 }

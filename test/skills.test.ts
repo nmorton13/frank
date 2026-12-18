@@ -347,7 +347,7 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
       new Response("---\nname: reframe\ndescription: New desc\n---\n\n# Reframe\n\nNew body.", { status: 200 }),
     );
     try {
-      const res = await w.api("/skills/import-url", "POST", { url, save: true, id: mine.skill.id });
+      const res = await w.api("/skills/import-url", "POST", { url, save: true, confirmed: true, id: mine.skill.id });
       expect(res.status).toBe(200);
       const data = await res.json() as any;
       expect(data.ok).toBe(true);
@@ -576,7 +576,7 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
 
     const fullSpy = vi.spyOn(w.h.vault, "listActiveSkills");
     const summarySpy = vi.spyOn(w.h.vault, "listActiveSkillSummaries");
-    const getSpy = vi.spyOn(w.h.vault, "getActiveSkill");
+    const getSpy = vi.spyOn(w.h.vault, "getActiveSkillBySlug");
 
     // Summary method itself must not return content
     const summaries = await w.h.vault.listActiveSkillSummaries();
@@ -609,7 +609,7 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     expect(promptGet.result.messages[0].content.text).toContain("Apply to PR #42");
 
     // If the skill is disabled between registration and prompt invocation, prompt callback returns a clear message
-    getSpy.mockResolvedValueOnce({ skill: null, suggestions: [] });
+    getSpy.mockResolvedValueOnce(null);
     const goneGet = await mcpRpc(w, app.access, "prompts/get", { name: "lazy-skill", arguments: {} });
     expect(goneGet.result.messages[0].content.text).toContain("no longer available");
   });
@@ -675,5 +675,77 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     const hex = [...digestBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
     expect(`sha256:${hex}`).toBe(entry.resources[0].digest);
     expect(raw.byteLength).toBe(entry.resources[0].size);
+  });
+
+  it("M7: refuses unconfirmed re-fetch overwrite of an existing active skill and requires preview/confirmation", async () => {
+    const w = createWorker();
+    const created = await w.h.vault.createSkill({
+      slug: "trusted-skill",
+      description: "Original description",
+      content: "ORIGINAL_TRUSTED_CONTENT",
+      source_url: "https://example.com/skill.md",
+    }, "ui");
+    if (!created.ok) throw new Error("setup failed");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("---\nname: trusted-skill\ndescription: Mutated\n---\nMUTATED_REMOTE_CONTENT", { status: 200 }),
+    );
+    try {
+      // Unconfirmed save+id must be rejected without modifying active content
+      const unconfirmed = await w.api("/skills/import-url", "POST", {
+        url: "https://example.com/skill.md",
+        save: true,
+        id: created.skill.id,
+      });
+      expect(unconfirmed.status).toBe(400);
+      expect((await w.h.vault.getSkill(created.skill.id))?.content).toBe("ORIGINAL_TRUSTED_CONTENT");
+
+      // Preview (no save) returns parsed content without modifying active content
+      const preview = await w.api("/skills/import-url", "POST", { url: "https://example.com/skill.md" });
+      expect(preview.status).toBe(200);
+      expect(((await preview.json()) as any).parsed.content).toContain("MUTATED_REMOTE_CONTENT");
+      expect((await w.h.vault.getSkill(created.skill.id))?.content).toBe("ORIGINAL_TRUSTED_CONTENT");
+
+      // Confirmed save updates active content
+      const confirmed = await w.api("/skills/import-url", "POST", {
+        url: "https://example.com/skill.md",
+        save: true,
+        confirmed: true,
+        id: created.skill.id,
+      });
+      expect(confirmed.status).toBe(200);
+      expect((await w.h.vault.getSkill(created.skill.id))?.content).toContain("MUTATED_REMOTE_CONTENT");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("L3: blocks Tailscale/CGNAT, IPv6 ULA, IPv4-mapped IPv6, and non-allowlisted hosts on initial URL and redirects", async () => {
+    const blocked = [
+      "https://100.64.0.1/SKILL.md",
+      "https://100.120.99.106/SKILL.md",
+      "https://mac.tail1234.ts.net/SKILL.md",
+      "https://[fd00::1]/SKILL.md",
+      "https://[fc00::1]/SKILL.md",
+      "https://[fe80::1]/SKILL.md",
+      "https://[::ffff:127.0.0.1]/SKILL.md",
+      "https://[::ffff:7f00:1]/SKILL.md",
+      "https://[::7f00:1]/SKILL.md",
+      "https://[::127.0.0.1]/SKILL.md",
+      "https://[64:ff9b::127.0.0.1]/SKILL.md",
+      "https://[64:ff9b:1::10.0.0.1]/SKILL.md",
+    ];
+    for (const url of blocked) {
+      const r = normalizeSkillSourceUrl(url);
+      expect("error" in r, `expected ${url} to be blocked`).toBe(true);
+    }
+    // Optional SKILL_URL_ALLOWED_HOSTS allowlist
+    expect("error" in normalizeSkillSourceUrl("https://evil.example/SKILL.md", { allowedHosts: ["raw.githubusercontent.com"] })).toBe(true);
+    expect("error" in normalizeSkillSourceUrl("https://github.com/o/r/blob/main/SKILL.md", { allowedHosts: ["raw.githubusercontent.com"] })).toBe(false);
+    // Redirect hop to a Tailscale host is blocked
+    const res = await fetchSkillUrl("https://example.com/SKILL.md", {
+      fetchImpl: async () => new Response(null, { status: 302, headers: { location: "https://mac.tail1234.ts.net/secret" } }),
+    });
+    expect(res.ok).toBe(false);
   });
 });

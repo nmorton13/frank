@@ -103,12 +103,13 @@ export function upsertGrantPolicy(
   grantId: string,
   patch: GrantPolicyPatch,
   actor = "ui",
+  defaults?: { displayName?: string | null; writeMode?: WriteMode },
 ): { ok: true; policy: GrantPolicy } | { ok: false; error: string } {
   const id = grantId.trim();
   if (!id) return { ok: false, error: "grant_id is required" };
   const cur = getGrantPolicy(sql, id);
 
-  let displayName = cur?.display_name ?? null;
+  let displayName = cur ? cur.display_name : (defaults?.displayName ?? null);
   if (patch.display_name !== undefined) {
     const cleaned = patch.display_name === null ? "" : String(patch.display_name).trim();
     if (cleaned.length > MAX_DISPLAY_NAME_LEN) {
@@ -117,7 +118,10 @@ export function upsertGrantPolicy(
     displayName = cleaned || null;
   }
 
-  let writeMode: WriteMode = cur?.write_mode ?? "default";
+  const fallbackMode: WriteMode = defaults?.writeMode && (WRITE_MODES as readonly string[]).includes(defaults.writeMode)
+    ? defaults.writeMode
+    : "default";
+  let writeMode: WriteMode = cur ? cur.write_mode : fallbackMode;
   if (patch.write_mode !== undefined) {
     if (!(WRITE_MODES as readonly string[]).includes(patch.write_mode)) {
       return { ok: false, error: `write_mode must be one of: ${WRITE_MODES.join(", ")}` };
@@ -196,9 +200,18 @@ export function resolveEffectivePolicy(
 }
 
 /** Keep grant_policies area references in sync when an area is renamed or merged. */
-export function renameAreaInPolicies(sql: SqlStorage, from: string, into: string) {
+export function renameAreaInPolicies(
+  sql: SqlStorage,
+  from: string,
+  into: string,
+  opts: { isMerge?: boolean; intoPrivate?: boolean } = {},
+) {
   for (const p of listGrantPolicies(sql)) {
-    const allowed = p.allowed_private_areas.map((a) => (a === from ? into : a));
+    // On a merge into an existing private area, never expand allowed_private_areas to grant access to `into`
+    // for apps that only had access to `from`. On a pure rename, carry the allowlist entry over.
+    const allowed = opts.isMerge && opts.intoPrivate
+      ? p.allowed_private_areas.filter((a) => a !== from)
+      : p.allowed_private_areas.map((a) => (a === from ? into : a));
     const denied = p.denied_areas.map((a) => (a === from ? into : a));
     const nextAllowed = [...new Set(allowed)].sort();
     const nextDenied = [...new Set(denied)].sort();
@@ -211,6 +224,19 @@ export function renameAreaInPolicies(sql: SqlStorage, from: string, into: string
         JSON.stringify(nextAllowed), JSON.stringify(nextDenied), now(), p.grant_id,
       );
     }
+  }
+}
+
+/** Keep grant_policies denied_skills references in sync when a skill slug is renamed. */
+export function renameSkillInPolicies(sql: SqlStorage, fromSlug: string, intoSlug: string) {
+  if (fromSlug === intoSlug) return;
+  for (const p of listGrantPolicies(sql)) {
+    if (!p.denied_skills.includes(fromSlug)) continue;
+    const nextDenied = [...new Set(p.denied_skills.map((s) => (s === fromSlug ? intoSlug : s)))].sort();
+    sql.exec(
+      `UPDATE grant_policies SET denied_skills = ?, updated_at = ? WHERE grant_id = ?`,
+      JSON.stringify(nextDenied), now(), p.grant_id,
+    );
   }
 }
 

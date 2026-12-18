@@ -11,6 +11,8 @@ export interface Env {
   PUBLIC_URL?: string;
   /** Optional comma-separated hostnames for /mcp when served on a custom domain. */
   MCP_ALLOWED_HOSTNAMES?: string;
+  /** Optional comma-separated hostnames allowed for skill URL imports and redirect hops (e.g. github.com,raw.githubusercontent.com). */
+  SKILL_URL_ALLOWED_HOSTS?: string;
   /** Cloudflare Access team domain, e.g. https://frank.cloudflareaccess.com. Required with ACCESS_AUD and ACCESS_ALLOWED_EMAILS: Access is the only sign-in. */
   ACCESS_TEAM_DOMAIN?: string;
   /** Application Audience (AUD) tag of the Access application that protects the browser paths. */
@@ -19,6 +21,8 @@ export interface Env {
   ACCESS_ALLOWED_EMAILS?: string;
   /** Comma-separated Access service-token client IDs allowed to call /api/* (scripts such as backups). */
   ACCESS_SERVICE_TOKENS?: string;
+  /** Local development only ("1" or "true"): explicit opt-in required for DEV_ALLOWED_HOSTS and LOCAL_MCP_NO_AUTH. Never set in production. */
+  ALLOW_DEV_AUTH?: string;
   /** Local development only: treat localhost requests as this owner, since Access can't sit in front of localhost. */
   DEV_OWNER_EMAIL?: string;
   /** Local development only: optional comma-separated extra hostnames (e.g. Tailscale Serve `mac.tail1234.ts.net`) trusted for DEV_OWNER_EMAIL and LOCAL_MCP_NO_AUTH. Never set on a public Worker. */

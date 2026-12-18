@@ -107,7 +107,35 @@ export function parseSkillResourceUri(uri: string): string | null {
   return m ? m[1] : null;
 }
 
-const PRIVATE_HOST_RE = /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[::1\]|::1|172\.(1[6-9]|2\d|3[01])\.)/i;
+const PRIVATE_IPV4_RE = /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+
+/** True if hostname is loopback, RFC1918, CGNAT/Tailscale (100.64.0.0/10, *.ts.net), IPv6 ULA/link-local/mapped, or internal. */
+export function isPrivateOrLocalHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/\.$/, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".ts.net")) {
+    return true;
+  }
+  // Unwrap IPv6 brackets
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const v6 = host.slice(1, -1);
+    // Block unspecified (::), loopback (::1), IPv4-compatible (::7f00:1 / ::127.0.0.1), IPv4-mapped (::ffff:...),
+    // expanded zero/mapped prefixes, NAT64 (64:ff9b::/96, 64:ff9b:1::/48), ULA (fc00::/7), and link-local (fe80::/10).
+    if (
+      /^::/i.test(v6) ||
+      /^0:0:0:0:0:(0|ffff):/i.test(v6) ||
+      /^64:ff9b:/i.test(v6) ||
+      /^(fc|fd)[0-9a-f]{2}:/i.test(v6) ||
+      /^fe[89ab][0-9a-f]:/i.test(v6)
+    ) return true;
+    return false;
+  }
+  if (/^::/i.test(host) || /^64:ff9b:/i.test(host)) return true;
+  if (PRIVATE_IPV4_RE.test(host)) return true;
+  // Block single-integer / hex IP literals (e.g., 2130706433, 0x7f000001)
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) return true;
+  return false;
+}
 
 /** Return true if raw is a syntactically valid http:// or https:// URL. */
 export function isHttpUrl(raw: string): boolean {
@@ -121,16 +149,19 @@ export function isHttpUrl(raw: string): boolean {
 
 /**
  * Validate an external skill URL and rewrite GitHub blob URLs to raw.githubusercontent.com.
- * Blocks non-HTTPS URLs and private/local hostnames.
+ * Blocks non-HTTPS URLs, private/local/Tailscale hostnames, and (when configured) non-allowlisted hosts.
  */
-export function normalizeSkillSourceUrl(raw: string): { fetchUrl: string; sourceUrl: string; fallbackSlug: string | null } | { error: string } {
+export function normalizeSkillSourceUrl(
+  raw: string,
+  opts: { allowedHosts?: string[] } = {},
+): { fetchUrl: string; sourceUrl: string; fallbackSlug: string | null } | { error: string } {
   const trimmed = raw.trim();
   if (!trimmed) return { error: "URL is required" };
   let u: URL;
   try { u = new URL(trimmed); } catch { return { error: "invalid URL" }; }
   if (u.protocol !== "https:") return { error: "URL must use https://" };
   const host = u.hostname.toLowerCase();
-  if (PRIVATE_HOST_RE.test(host) || host.endsWith(".local") || host.endsWith(".internal"))
+  if (isPrivateOrLocalHost(host))
     return { error: "private or local hostnames are not allowed" };
 
   let fetchUrl = u.toString();
@@ -142,6 +173,14 @@ export function normalizeSkillSourceUrl(raw: string): { fetchUrl: string; source
     if (parts.length >= 5 && parts[2] === "blob") {
       const [owner, repo, , ref, ...rest] = parts;
       fetchUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${rest.join("/")}`;
+    }
+  }
+
+  if (opts.allowedHosts?.length) {
+    const allow = new Set(opts.allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean));
+    const fetchHost = new URL(fetchUrl).hostname.toLowerCase();
+    if (!allow.has(host) && !allow.has(fetchHost)) {
+      return { error: `host "${host}" is not in SKILL_URL_ALLOWED_HOSTS` };
     }
   }
 
@@ -172,7 +211,7 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
  */
 export async function fetchSkillUrl(
   initialUrl: string,
-  opts: { fetchImpl?: typeof fetch; maxBytes?: number; maxRedirects?: number; timeoutMs?: number } = {},
+  opts: { fetchImpl?: typeof fetch; maxBytes?: number; maxRedirects?: number; timeoutMs?: number; allowedHosts?: string[] } = {},
 ): Promise<FetchSkillResult> {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
   const maxBytes = opts.maxBytes ?? MAX_SKILL_FETCH_BYTES;
@@ -205,7 +244,7 @@ export async function fetchSkillUrl(
       } catch {
         return { ok: false, status: 400, error: "Redirect target is not a valid URL" };
       }
-      const nextNorm = normalizeSkillSourceUrl(resolved);
+      const nextNorm = normalizeSkillSourceUrl(resolved, { allowedHosts: opts.allowedHosts });
       if ("error" in nextNorm) {
         return { ok: false, status: 400, error: `Redirect blocked: ${nextNorm.error}` };
       }

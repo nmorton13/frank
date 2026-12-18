@@ -38,6 +38,7 @@ const skillBodySchema = z.object({
   enabled: z.boolean().optional(),
   replace: z.boolean().optional(),
   save: z.boolean().optional(),
+  confirmed: z.boolean().optional(),
 });
 
 function parseSkillBody(raw: unknown) {
@@ -48,15 +49,20 @@ function parseSkillBody(raw: unknown) {
   return { ok: false as const, error: `Invalid field "${field}": ${issue?.message ?? "invalid value"}` };
 }
 
-/** HTML responses: no framing (clickjacking), no referrer leaks, no caching. */
+/** HTML responses: strict nonce-based CSP, no framing (clickjacking), no referrer leaks, no caching. */
 function html(body: string, status = 200, extra?: HeadersInit) {
+  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const withNonce = body.replace("<script>", `<script nonce="${nonce}">`);
   const h = new Headers(extra);
   h.set("content-type", "text/html; charset=utf-8");
   h.set("cache-control", "no-store");
   h.set("x-frame-options", "DENY");
-  h.set("content-security-policy", "frame-ancestors 'none'");
+  h.set(
+    "content-security-policy",
+    `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+  );
   h.set("referrer-policy", "no-referrer");
-  return new Response(body, { status, headers: h });
+  return new Response(withNonce, { status, headers: h });
 }
 const SIGN_IN_PAGE = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>frank-memory</title><body style="font-family:system-ui;max-width:480px;margin:4rem auto;padding:0 1rem"><h2>frank-memory</h2><p>This vault signs in through Cloudflare Access, and this request didn't carry a valid Access identity. Open the vault at its Access-protected address and sign in there.</p>`;
 
@@ -188,7 +194,11 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
       ...(Array.isArray(b.denied_areas) ? { denied_areas: b.denied_areas.map(String) } : {}),
       ...(Array.isArray(b.denied_skills) ? { denied_skills: b.denied_skills.map(String) } : {}),
     };
-    const res = await vault.upsertGrantPolicy(grantId, patch, "ui");
+    const app = ((await listConnectedApps(env)) as any[]).find((g) => g.grant_id === grantId);
+    const defaults = app
+      ? { displayName: (app.initial_display_name as string | null) ?? null, writeMode: app.initial_write_mode as WriteMode | undefined }
+      : undefined;
+    const res = await vault.upsertGrantPolicy(grantId, patch, "ui", defaults);
     return json(res, res.ok ? 200 : 400);
   }
   if ((r = p.match(/^\/oauth\/grants\/([^/]+)$/)) && m === "DELETE") {
@@ -199,7 +209,10 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     await vault.deleteGrantPolicy(grantId);
     await env.OAUTH_PROVIDER.revokeGrant(grantId, OAUTH_USER_ID);
     // Also remove the dynamically registered client so its client_id can't be reused silently.
-    if (qp.get("delete_client") === "1" && app) await env.OAUTH_PROVIDER.deleteClient(app.client_id);
+    if (qp.get("delete_client") === "1" && app) {
+      await vault.recordRevokedClient(app.client_id);
+      await env.OAUTH_PROVIDER.deleteClient(app.client_id);
+    }
     await vault.logAudit("oauth_revoke", "ui", { client_id: app?.client_id, client_name: app?.client_name, deleted_client: qp.get("delete_client") === "1" });
     return json({ ok: true });
   }
@@ -209,7 +222,8 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   }
   if ((r = p.match(/^\/oauth\/clients\/([^/]+)$/)) && m === "DELETE") {
     const id = decodeURIComponent(r[1]);
-    // Deleting a client also cuts off every grant it holds.
+    // Deleting a client also cuts off every grant it holds (including a client-level tombstone against pagination races).
+    await vault.recordRevokedClient(id);
     const grants = ((await listConnectedApps(env)) as any[]).filter((g) => g.client_id === id);
     await vault.recordRevokedGrants(grants.map((g) => ({ grant_id: g.grant_id, client_id: id })));
     for (const g of grants) {
@@ -246,15 +260,19 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     const parsedBody = parseSkillBody(await body());
     if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, 400);
     const b = parsedBody.data;
-    const norm = normalizeSkillSourceUrl(b.url ?? "");
+    const allowedHosts = (env.SKILL_URL_ALLOWED_HOSTS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const norm = normalizeSkillSourceUrl(b.url ?? "", { allowedHosts });
     if ("error" in norm) return json({ ok: false, error: norm.error }, 400);
-    const fetched = await fetchSkillUrl(norm.fetchUrl);
+    const fetched = await fetchSkillUrl(norm.fetchUrl, { allowedHosts });
     if (!fetched.ok) return json({ ok: false, error: fetched.error }, fetched.status);
     const parsed = parseSkillMarkdown(fetched.text, norm.fallbackSlug ?? undefined);
     if (!parsed.content) return json({ ok: false, error: "Fetched file was empty" }, 400);
-    // Re-fetch of an existing skill: update that row by id and keep its slug and enabled state,
-    // so a renamed skill is never duplicated and a different skill sharing the remote slug is never overwritten.
+    // Re-fetch of an existing skill requires explicit owner confirmation after reviewing the preview,
+    // so an app-supplied source_url cannot silently overwrite an active trusted skill on one click.
     if (b.save && b.id) {
+      if (!b.confirmed) {
+        return json({ ok: false, error: "Re-fetching an existing skill requires preview and explicit confirmation before saving." }, 400);
+      }
       const cur = await vault.getSkill(b.id);
       if (!cur) return json({ ok: false, error: "skill not found" }, 404);
       const updated = await vault.updateSkill(cur.id, {
@@ -380,7 +398,7 @@ const mcpApiHandler = {
     const grantId = grantIdOf(req);
     if (!grantId) return revokedResponse();
     const [revoked, skills, policy] = await Promise.all([
-      vault.isGrantRevoked(grantId),
+      vault.isGrantRevoked(grantId, props.clientId),
       vault.listActiveSkillSummaries(),
       vault.resolveEffectivePolicy(grantId, { displayName: props.displayName, writeMode: props.writeMode }),
     ]);
@@ -418,7 +436,13 @@ const appHandler = {
     const audit = (action: string, actor: string, details: unknown) => vaultStub(env).logAudit(action, actor, details);
 
     // Approving an app needs a person; a service token can't.
-    if (url.pathname === "/authorize") return handleAuthorize(req, env, { signedInAs: owner, audit });
+    if (url.pathname === "/authorize") {
+      return handleAuthorize(req, env, {
+        signedInAs: owner,
+        audit,
+        consumeConsent: (h) => vaultStub(env).consumeConsentHandle(h),
+      });
+    }
 
     if (!caller) {
       if (url.pathname === "/" && req.method === "GET") return html(SIGN_IN_PAGE, 401);
@@ -470,9 +494,9 @@ function getProvider(env: Env, req: Request): OAuthProvider<Env> {
     accessTokenTTL: 60 * 60, // 1h
     refreshTokenTTL: 60 * 60 * 24 * 90, // 90d
     resourceMetadata: { resource: `${base}/mcp`, resource_name: resourceName(env) },
-    // A revoked app can't refresh its way back in (invalid_grant also makes the library revoke the grant again).
-    tokenExchangeCallback: async ({ grantType, grantId, env }) => {
-      if (grantType === GrantType.REFRESH_TOKEN && (await vaultStub(env as Env).isGrantRevoked(grantId)))
+    // A revoked app or deleted client can't refresh its way back in (invalid_grant also makes the library revoke the grant again).
+    tokenExchangeCallback: async ({ grantType, grantId, clientId, env }) => {
+      if (grantType === GrantType.REFRESH_TOKEN && (await vaultStub(env as Env).isGrantRevoked(grantId, clientId)))
         throw new OAuthError("invalid_grant", { description: "This app's access was revoked." });
     },
   });

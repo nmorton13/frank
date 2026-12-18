@@ -12,7 +12,7 @@ import { minSemanticSim, runJudgeConflicts, runJudgeRelevance, useSqliteVectors 
 import { areaDefs } from "./areas";
 import { embedTexts } from "./index-sync";
 import { listKnownTags } from "./tagging";
-import { COLS, FRESH_WINDOW_MS, getMemory, hydrateMemory, Memory, RecallHit, RecallWhy, TAG_EXPANSION_MAX } from "./types";
+import { areaExclusionSql, COLS, FRESH_WINDOW_MS, getMemory, hydrateMemory, Memory, RecallHit, RecallWhy, scrubHiddenLinks, TAG_EXPANSION_MAX } from "./types";
 
 export interface RecallDeps {
   sql: SqlStorage;
@@ -94,7 +94,7 @@ export async function recallMemories(
       // Include both preferences and 'avoid' anti-patterns when an area overflows its full budget.
       const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, area, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
       if (prefs?.length) add(`${area} preferences`, "area_prefs", prefs);
-      const srow = deps.sql.exec(`SELECT summary, summary_updated_at FROM areas WHERE name = ? AND summary IS NOT NULL`, area).toArray()[0];
+      const srow = deps.sql.exec(`SELECT summary, summary_updated_at FROM areas WHERE name = ? AND summary IS NOT NULL AND summary_dirty = 0`, area).toArray()[0];
       if (srow?.summary) area_summary = { area, summary: srow.summary as string, updated_at: (srow.summary_updated_at as string | null) ?? null };
     }
   }
@@ -112,6 +112,7 @@ export async function recallMemories(
       }
     }
   }
+  const scrubbed = scrubHiddenLinks(deps.sql, results, input.excludeAreas);
   return {
     mode: found.mode,
     ...("judged" in found ? { judged: true } : {}),
@@ -119,8 +120,8 @@ export async function recallMemories(
     ...(area_summary ? { area_summary } : {}),
     complete,
     ...(partial.length ? { partial } : {}),
-    ...(input.explain ? { total_est_tokens: results.reduce((n, r) => n + ((r as RecallHit).why?.est_tokens ?? 0), 0) } : {}),
-    results,
+    ...(input.explain ? { total_est_tokens: scrubbed.reduce((n, r) => n + ((r as RecallHit).why?.est_tokens ?? 0), 0) } : {}),
+    results: scrubbed,
   };
 }
 
@@ -211,6 +212,8 @@ export async function searchMemories(
       if (input.type) { vecWhere.push("type = ?"); vecArgs.push(input.type); }
       if (input.status) { vecWhere.push("status = ?"); vecArgs.push(input.status); }
       else vecWhere.push("status IN ('active','proposed')");
+      const vecExcl = areaExclusionSql(excluded);
+      if (vecExcl.clause) { vecWhere.push(vecExcl.clause); vecArgs.push(...vecExcl.args); }
       for (const r of deps.sql.exec(`SELECT id, embedding FROM memories WHERE ${vecWhere.join(" AND ")}`, ...vecArgs)) {
         sims.set(r.id as string, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
       }
@@ -250,6 +253,8 @@ export async function searchMemories(
     if (input.type) { where.push("m.type = ?"); args.push(input.type); }
     if (input.status) { where.push("m.status = ?"); args.push(input.status); }
     else where.push("m.status IN ('active','proposed')");
+    const kwExcl = areaExclusionSql(excluded, "m.area");
+    if (kwExcl.clause) { where.push(kwExcl.clause); args.push(...kwExcl.args); }
     keywordRows = deps.sql.exec(
       `SELECT m.id AS id, bm25(memories_fts, 1.0, 0.3) AS bm25 FROM memories_fts JOIN memories m ON m.rowid = memories_fts.rowid
        WHERE ${where.join(" AND ")} ORDER BY bm25(memories_fts, 1.0, 0.3) LIMIT 20`, ...args).toArray()
@@ -269,7 +274,9 @@ export async function searchMemories(
     const baseIds = [...new Set([...loose, ...[...keyword.keys()].filter(eligible)])];
     // 1-hop cross-area tag expansion: pull memories sharing tags named in the query or on the top hits into Clef's pool.
     // Skip overly broad tags (>25% of live memories once the vault has >=20) so universal tags (e.g. owner nicknames) don't add noise.
-    const liveCount = Number(deps.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed')`).one().n);
+    const liveExcl = areaExclusionSql(excluded);
+    const liveExtra = liveExcl.clause ? ` AND ${liveExcl.clause}` : "";
+    const liveCount = Number(deps.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed')${liveExtra}`, ...liveExcl.args).one().n);
     const maxTagFreq = liveCount >= 20 ? Math.max(5, Math.floor(liveCount * 0.25)) : Number.MAX_SAFE_INTEGER;
     const rawSeedTags = new Set<string>(tagsNamedIn(query, listKnownTags(deps.sql, 200, { excludeAreas: input.excludeAreas })));
     for (const id of baseIds.slice(0, 5)) {
@@ -280,10 +287,12 @@ export async function searchMemories(
     if (rawSeedTags.size) {
       const rawList = [...rawSeedTags].slice(0, 20);
       const ph = rawList.map(() => "?").join(",");
+      const tagExcl = areaExclusionSql(excluded, "m.area");
+      const tagExtra = tagExcl.clause ? ` AND ${tagExcl.clause}` : "";
       for (const r of deps.sql.exec(
         `SELECT mt.tag, COUNT(*) AS n FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
-         WHERE mt.tag IN (${ph}) AND m.status IN ('active','proposed') GROUP BY mt.tag`,
-        ...rawList,
+         WHERE mt.tag IN (${ph}) AND m.status IN ('active','proposed')${tagExtra} GROUP BY mt.tag`,
+        ...rawList, ...tagExcl.args,
       )) {
         if (Number(r.n) <= maxTagFreq) seedTags.add(r.tag as string);
       }

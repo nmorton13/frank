@@ -1,12 +1,16 @@
 DEV_OWNER_EMAIL=you@example.com
 
 # --- Optional: 100% local mode (`npm run dev:local`) ---
-# Allow local MCP clients to connect to http://localhost:8787/mcp without OAuth (omit or set 0 to use local OAuth 2.1):
+# Explicit opt-in required for LOCAL_MCP_NO_AUTH and DEV_ALLOWED_HOSTS (never set in production; ignored when Access is configured):
+# ALLOW_DEV_AUTH=1
+# Allow local MCP clients to connect to http://localhost:8787/mcp without OAuth (omit to use local OAuth 2.1, recommended):
 # LOCAL_MCP_NO_AUTH=1
-# Optional: expose privately over Tailscale Serve (`tailscale serve --bg http://127.0.0.1:8787`):
+# Optional: expose privately over Tailscale Serve (`tailscale serve --bg http://127.0.0.1:8787`, requires ALLOW_DEV_AUTH=1):
 # DEV_ALLOWED_HOSTS=your-mac.your-tailnet.ts.net
 # MCP_ALLOWED_HOSTNAMES=your-mac.your-tailnet.ts.net
 # PUBLIC_URL=https://your-mac.your-tailnet.ts.net
+# Optional: restrict skill URL imports and redirects to specific HTTPS hostnames:
+# SKILL_URL_ALLOWED_HOSTS=github.com,raw.githubusercontent.com
 
 # Local vector search (auto-enabled by `wrangler.local-only.jsonc` when VECTORIZE is omitted):
 # VECTOR_BACKEND=sqlite

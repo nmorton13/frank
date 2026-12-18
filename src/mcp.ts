@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   fillOwner, formatSkillMarkdown, isHttpUrl, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MAX_SESSION_LEN,
   MAX_SKILL_CONTENT_LEN, MAX_SKILL_DESC_LEN, MAX_SKILL_NAME_LEN, MAX_SKILL_REASON_LEN, MAX_SKILL_SLUG_LEN,
-  MEMORY_STATUSES, MEMORY_TYPES, parseSkillResourceUri, slimMemory, withClient,
+  MEMORY_STATUSES, MEMORY_TYPES, normalizeSkillSlug, parseSkillResourceUri, slimMemory, withClient,
 } from "./helpers";
 import type { MemoryVault } from "./vault";
 import type { EffectivePolicy } from "./vault/policies";
@@ -129,8 +129,8 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
       uri: uri.href, mimeType: "application/json",
       text: JSON.stringify((await vault.listAreas())
         .filter((a) => !excludedSet.has(a.name))
-        .map(({ name, description, summary, summary_updated_at, aliases, memories }) =>
-          ({ name, description, ...(summary ? { summary, summary_updated_at } : {}), aliases, memories }))),
+        .map(({ name, description, summary, summary_updated_at, summary_dirty, aliases, memories }) =>
+          ({ name, description, ...(!summary_dirty && summary ? { summary, summary_updated_at } : {}), aliases, memories }))),
     }],
   }));
 
@@ -274,7 +274,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
   if (writeMode === "default") {
     server.registerTool("set_memory_area", {
       title: "Set memory area",
-      description: t("Move a memory to a different area (or 'general' / null for no area) and lock that choice against automatic relabeling. Creates the area if it doesn't exist yet. Only call this when {owner} asks you to re-file or fix a misfiled memory's area—do not reorganize areas unprompted."),
+      description: t("Move a memory to a different area (or 'general' / null for no area) and lock that choice against automatic relabeling. Only call this when {owner} asks you to re-file or fix a misfiled memory's area—do not reorganize areas unprompted."),
       inputSchema: z.object({
         id: z.string().min(1).describe("Memory id to re-file"),
         area: z.string().max(60).nullable().describe("Target area name (e.g. 'home-network', 'recipe-app'), or 'general' / null for no area"),
@@ -314,7 +314,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
       const active = (await vault.listActiveSkillSummaries()).filter((s) => !deniedSkills.has(s.slug));
       return json({ skills: active.map(({ slug: s, name, description, updated_at }) => ({ slug: s, name, description, updated_at })) });
     }
-    const { skill, suggestions } = await vault.getActiveSkill(slug);
+    const { skill, suggestions } = await vault.getActiveSkill(slug, { denySlugs: [...deniedSkills] });
     const visibleSuggestions = suggestions.filter((s) => !deniedSkills.has(s.slug));
     if (!skill || deniedSkills.has(skill.slug)) {
       return json({
@@ -348,7 +348,11 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
         source_url: z.string().max(500).refine((s) => !s.trim() || isHttpUrl(s), "must be an http(s) URL").optional().describe("Optional http(s) source URL (e.g. GitHub SKILL.md URL) for one-click re-fetch in the dashboard"),
       }),
     }, async (a) => {
-      const r = await vault.proposeSkill({ ...a, source: src(a.source) }, actor);
+      const normSlug = normalizeSkillSlug(a.slug);
+      if (normSlug && deniedSkills.has(normSlug)) {
+        return json({ ok: false, error: "skill not permitted for this app" });
+      }
+      const r = await vault.proposeSkill({ ...a, source: src(a.source) }, actor, { denySlugs: [...deniedSkills] });
       if (!r.ok) return json(r);
       return json({
         ok: true,
@@ -374,8 +378,22 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
         }),
       },
       async ({ context }) => {
-        const { skill } = await vault.getActiveSkill(sk.slug);
-        if (!skill) {
+        if (deniedSkills.has(sk.slug)) {
+          return {
+            description: sk.description,
+            messages: [
+              {
+                role: "user" as const,
+                content: {
+                  type: "text" as const,
+                  text: `Skill "${sk.slug}" is no longer active or enabled.`,
+                },
+              },
+            ],
+          };
+        }
+        const skill = await vault.getActiveSkillBySlug(sk.slug);
+        if (!skill || skill.slug !== sk.slug || deniedSkills.has(skill.slug)) {
           return {
             description: sk.description,
             messages: [

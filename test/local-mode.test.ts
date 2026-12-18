@@ -136,25 +136,28 @@ describe("OpenAI-compatible embed, chat, llm judge, and reranker calls", () => {
 });
 
 describe("localMcpNoAuth guard", () => {
-  it("only enables no-auth /mcp on localhost with DEV_OWNER_EMAIL and no non-local PUBLIC_URL", () => {
+  it("only enables no-auth /mcp on localhost with ALLOW_DEV_AUTH + DEV_OWNER_EMAIL and no non-local PUBLIC_URL", () => {
     const localReq = new Request("http://localhost:8787/mcp");
     const remoteReq = new Request("https://memory.example.com/mcp");
-    expect(localMcpNoAuth(localReq, { DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(true);
-    expect(localMcpNoAuth(localReq, { DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "true" } as Env)).toBe(true);
-    expect(localMcpNoAuth(localReq, { DEV_OWNER_EMAIL: "me@example.com" } as Env)).toBe(false);
-    expect(localMcpNoAuth(localReq, { LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(false);
-    expect(localMcpNoAuth(remoteReq, { DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(false);
+    expect(localMcpNoAuth(localReq, { ALLOW_DEV_AUTH: "1", DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(true);
+    expect(localMcpNoAuth(localReq, { ALLOW_DEV_AUTH: "true", DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "true" } as Env)).toBe(true);
+    expect(localMcpNoAuth(localReq, { DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(false);
+    expect(localMcpNoAuth(localReq, { ALLOW_DEV_AUTH: "1", DEV_OWNER_EMAIL: "me@example.com" } as Env)).toBe(false);
+    expect(localMcpNoAuth(localReq, { ALLOW_DEV_AUTH: "1", LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(false);
+    expect(localMcpNoAuth(remoteReq, { ALLOW_DEV_AUTH: "1", DEV_OWNER_EMAIL: "me@example.com", LOCAL_MCP_NO_AUTH: "1" } as Env)).toBe(false);
     expect(
       localMcpNoAuth(localReq, {
+        ALLOW_DEV_AUTH: "1",
         DEV_OWNER_EMAIL: "me@example.com",
         LOCAL_MCP_NO_AUTH: "1",
         PUBLIC_URL: "https://memory.example.com",
       } as Env),
     ).toBe(false);
 
-    // Private Tailscale Serve hostname explicitly opted in via DEV_ALLOWED_HOSTS
+    // Private Tailscale Serve hostname explicitly opted in via ALLOW_DEV_AUTH + DEV_ALLOWED_HOSTS
     const tsReq = new Request("https://my-mac.tail1234.ts.net/mcp");
     const tsEnv = {
+      ALLOW_DEV_AUTH: "1",
       DEV_OWNER_EMAIL: "me@example.com",
       DEV_ALLOWED_HOSTS: "my-mac.tail1234.ts.net",
       PUBLIC_URL: "https://my-mac.tail1234.ts.net",

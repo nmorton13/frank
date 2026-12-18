@@ -103,8 +103,54 @@ export function isExcluded(sql: SqlStorage, hash: string): boolean {
   return sql.exec(`SELECT 1 FROM exclusions WHERE pattern_hash = ? LIMIT 1`, hash).toArray().length > 0;
 }
 
-export function findByHash(sql: SqlStorage, hash: string): Memory | null {
+export function areaExclusionSql(excludeAreas: string[] | Set<string> | undefined, col = "area"): { clause: string; args: unknown[] } {
+  const excluded = excludeAreas instanceof Set ? excludeAreas : new Set(excludeAreas ?? []);
+  if (!excluded.size) return { clause: "", args: [] };
+  const parts: string[] = [];
+  const args: unknown[] = [];
+  if (excluded.has("general")) parts.push(`${col} IS NOT NULL`);
+  const named = [...excluded].filter((a) => a !== "general");
+  if (named.length) {
+    parts.push(`(${col} IS NULL OR ${col} NOT IN (${named.map(() => "?").join(",")}))`);
+    args.push(...named);
+  }
+  return { clause: parts.join(" AND "), args };
+}
+
+export function findByHash(sql: SqlStorage, hash: string, excludeAreas?: string[]): Memory | null {
   // Copies can exist (a restated fact next to its superseded original), so prefer the current one.
-  return hydrateMemory(sql.exec(`SELECT ${COLS} FROM memories WHERE content_hash = ? AND status != 'rejected'
-    ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash).toArray()[0]);
+  const excl = areaExclusionSql(excludeAreas);
+  const extra = excl.clause ? ` AND ${excl.clause}` : "";
+  return hydrateMemory(sql.exec(`SELECT ${COLS} FROM memories WHERE content_hash = ? AND status != 'rejected'${extra}
+    ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash, ...excl.args).toArray()[0]);
+}
+
+/** Strip supersedes / similar_to links pointing to memories in excluded areas so hidden IDs are never disclosed. */
+export function scrubHiddenLinks<T extends { supersedes?: string | null; similar_to?: string | null }>(
+  sql: SqlStorage,
+  rows: T[],
+  excludeAreas?: string[],
+): T[] {
+  if (!excludeAreas?.length || !rows.length) return rows;
+  const excluded = new Set(excludeAreas);
+  const refIds = new Set<string>();
+  for (const r of rows) {
+    if (r.supersedes) refIds.add(r.supersedes);
+    if (r.similar_to) refIds.add(r.similar_to);
+  }
+  if (!refIds.size) return rows;
+  const ids = [...refIds];
+  const hiddenIds = new Set<string>();
+  const ph = ids.map(() => "?").join(",");
+  for (const row of sql.exec(`SELECT id, area FROM memories WHERE id IN (${ph})`, ...ids)) {
+    const a = (row.area as string | null) ?? null;
+    if (a === null ? excluded.has("general") : excluded.has(a)) hiddenIds.add(row.id as string);
+  }
+  if (!hiddenIds.size) return rows;
+  return rows.map((r) => {
+    const hideSup = !!r.supersedes && hiddenIds.has(r.supersedes);
+    const hideSim = !!r.similar_to && hiddenIds.has(r.similar_to);
+    if (!hideSup && !hideSim) return r;
+    return { ...r, ...(hideSup ? { supersedes: null } : {}), ...(hideSim ? { similar_to: null } : {}) };
+  });
 }

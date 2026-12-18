@@ -2,7 +2,7 @@
 import type { Env } from "../env";
 import {
   bestMatch, classifySimilarity, CLEF_MIN_CONFLICT, coerceItems, contentHash, ImportItem, looksLikeSecret,
-  MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MemoryStatus, metadataProblem, splitImportText, unitVector,
+  MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MemoryStatus, metadataProblem, pickArea, splitImportText, unitVector,
 } from "../helpers";
 import { areaDefs, labelArea, promoteAreas } from "./areas";
 import { embedTexts } from "./index-sync";
@@ -44,7 +44,8 @@ export async function bulkRememberVault(
   if (items.length > MAX_IMPORT_ITEMS) return { ok: false, error: `too many items: the text splits into ${items.length}, at most ${MAX_IMPORT_ITEMS} per import; split it into batches` };
   const batchId = newId("batch"); const t = now();
   const auto = deps.approvalMode() === "auto";
-  let duplicates = 0, excluded = 0, secrets = 0, invalid = 0;
+  // notStored: forget-record matches for restricted apps, reported without naming the forget record (accepted risk L1).
+  let duplicates = 0, excluded = 0, notStored = 0, secrets = 0, invalid = 0;
   const seen = new Set<string>();
   const candidates: (ImportItem & { content: string; hash: string })[] = [];
   for (const it of items) {
@@ -54,8 +55,12 @@ export async function bulkRememberVault(
     const meta = metadataProblem(it);
     if (meta) { if (meta.kind === "secret") secrets++; else invalid++; continue; }
     const hash = await contentHash(content);
-    if (seen.has(hash) || findByHash(deps.sql, hash)) { duplicates++; continue; }
-    if (isExcluded(deps.sql, hash)) { excluded++; continue; }
+    if (seen.has(hash) || findByHash(deps.sql, hash, input.excludeAreas)) { duplicates++; continue; }
+    if (isExcluded(deps.sql, hash)) {
+      if (excludedAreas.size > 0) { seen.add(hash); notStored++; }
+      else excluded++;
+      continue;
+    }
     seen.add(hash);
     candidates.push({ ...it, content, hash });
   }
@@ -71,14 +76,22 @@ export async function bulkRememberVault(
   }
 
   const nearDuplicates: { content: string; matches_id: string; matches: string; similarity: number }[] = [];
-  const areas = areaDefs(deps.sql);
+  const areas = areaDefs(deps.sql).filter((a) => !excludedAreas.has(a.name));
   const inserted: { id: string; type: string; status: string; content: string }[] = [];
   const review: { id: string; similar_to: string; similarity: number }[] = [];
   candidates.forEach((c, i) => {
     // Check again: a forget or an identical save may have landed while we waited for embeddings.
     // From here to the inserts nothing awaits, so no other request can interleave.
-    if (isExcluded(deps.sql, c.hash)) { excluded++; return; }
-    if (findByHash(deps.sql, c.hash)) { duplicates++; return; }
+    if (isExcluded(deps.sql, c.hash)) {
+      if (excludedAreas.size > 0) notStored++;
+      else excluded++;
+      return;
+    }
+    if (findByHash(deps.sql, c.hash, input.excludeAreas)) { duplicates++; return; }
+    const type = c.type ?? "note";
+    const src = c.source ?? input.source ?? null;
+    const picked = pickArea({ content: c.content, type, source: src }, {}, areas);
+    if (isHidden(picked.area)) { invalid++; return; }
     let status: MemoryStatus = "active";
     let similarTo: string | null = null, similarity = 0;
     let unit: Float32Array | null = null;
@@ -96,14 +109,14 @@ export async function bulkRememberVault(
         similarity = Number(best.sim.toFixed(4));
       }
     }
-    const id = newId(); const type = c.type ?? "note";
+    const id = newId();
     deps.sql.exec(
       `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, embedding, embedded_hash)
        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
-      id, c.content, type, status, c.source ?? input.source ?? null, c.hash, batchId, c.source_date ?? null, t, t, similarTo,
+      id, c.content, type, status, src, c.hash, batchId, c.source_date ?? null, t, t, similarTo,
       vecs ? new Float32Array(vecs[i]).buffer : null, vecs ? c.hash : null);
     if (similarTo) review.push({ id, similar_to: similarTo, similarity });
-    labelArea(deps.sql, id, { areas, run: batchId });
+    labelArea(deps.sql, id, { areas, run: batchId, excludeAreas: input.excludeAreas });
     queueTag(deps.sql, id, c.hash);
     queueMerge(deps.sql, id);
     inserted.push({ id, type, status, content: c.content });
@@ -127,14 +140,15 @@ export async function bulkRememberVault(
   }
   audit(deps.sql, "bulk_remember", null, actor, {
     batch_id: batchId, added: inserted.length, needs_review: auto ? 0 : review.length, possible_conflicts: auto ? review.length : 0, near_duplicates: nearDuplicates.length,
-    duplicates, excluded, secrets, invalid,
+    duplicates, excluded, not_stored: notStored, secrets, invalid,
   });
   const idx = await deps.indexNow(inserted.map((m) => m.id));
   await deps.scheduleAlarm();
   return {
     ok: true, batch_id: inserted.length ? batchId : null, total: items.length,
     added: inserted.length, active: auto ? inserted.length : inserted.length - review.length,
-    needs_review: auto ? 0 : review.length, possible_conflicts: auto ? review.length : 0, duplicates, near_duplicates: nearDuplicates.length, excluded, secrets_skipped: secrets, invalid,
+    needs_review: auto ? 0 : review.length, possible_conflicts: auto ? review.length : 0, duplicates, near_duplicates: nearDuplicates.length, excluded,
+    ...(notStored ? { not_stored: notStored } : {}), secrets_skipped: secrets, invalid,
     ...(vecs ? {} : { dedupe_warning: "embeddings unavailable; only exact duplicates were detected" }),
     [auto ? "conflicts" : "review"]: review.slice(0, 100), near_duplicate_items: nearDuplicates.slice(0, 100),
     ...idx,

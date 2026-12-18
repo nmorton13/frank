@@ -71,6 +71,8 @@ export async function handleAuthorize(
     /** The signed-in owner (Access email, or DEV_OWNER_EMAIL locally); null if nobody. */
     signedInAs: string | null;
     audit: (action: string, actor: string, details: unknown) => Promise<unknown>;
+    /** Atomically claim a consent handle so concurrent POSTs cannot double-approve. */
+    consumeConsent?: (handle: string) => Promise<boolean>;
   },
 ): Promise<Response> {
   let authReq: AuthRequest;
@@ -79,9 +81,9 @@ export async function handleAuthorize(
   } catch (e) {
     return errorPage((e as Error).message || "Invalid authorization request");
   }
-  // OAuth 2.1 / MCP: PKCE with S256 is mandatory (the provider rejects 'plain'; we also reject a missing challenge).
-  if (!authReq.codeChallenge || authReq.codeChallengeMethod !== "S256")
-    return errorPage("PKCE with code_challenge_method=S256 is required.");
+  // OAuth 2.1 / MCP: PKCE with S256 is mandatory and code_challenge must be RFC 7636 base64url (43-128 chars).
+  if (!authReq.codeChallenge || authReq.codeChallengeMethod !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(authReq.codeChallenge))
+    return errorPage("PKCE with a valid S256 code_challenge is required.");
   // Behind Cloudflare Access every request here carries an identity; without one, refuse.
   if (!opts.signedInAs) return errorPage("Sign in through Cloudflare Access to approve apps.", 401);
   const signedInAs = opts.signedInAs;
@@ -93,10 +95,13 @@ export async function handleAuthorize(
   if (req.method !== "POST") return errorPage("Method not allowed", 405);
 
   const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(req.url).origin) return errorPage("Cross-site form post rejected", 403);
+  if (!origin || origin !== new URL(req.url).origin) return errorPage("Cross-site form post rejected", 403);
   const form = await req.formData();
   const handle = String(form.get("handle") ?? "");
   const decision = String(form.get("decision") ?? "");
+  if (opts.consumeConsent && !(await opts.consumeConsent(handle))) {
+    return errorPage("This authorization request has already been used.", 400);
+  }
   // Who is being approved comes only from the consent transaction (bound to this browser by cookie and
   // shown on the page), never from this POST's query string, which a crafted form could change.
   const nameOf = async (clientId: string) => (await env.OAUTH_PROVIDER.lookupClient(clientId))?.clientName || clientId;

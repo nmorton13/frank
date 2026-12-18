@@ -4,13 +4,13 @@ import { defaultGuide } from "./guide";
 import {
   Backup, contentHash, AREA_SUMMARY_MIN_MEMORIES, fillOwner, isMemoryType, looksLikeSecret,
   MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne, normalizeArea,
-  normalizeTag, parseQuality, parseRetentionDays, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
+  normalizeTag, parseQuality, parseRetentionDays, pickArea, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
   qualityPrompt, resolveArea, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex,
 } from "./helpers";
 import { backendSummary, resolveAiTarget, runChat, useSqliteVectors } from "./vault/ai";
 import {
   audit, CLEANUP_EVERY_MS, COLS, findByHash, FORGET_PAGE, getMemory, getSetting, hydrateMemory,
-  isExcluded, ListFilters, Memory, newId, now, PHRASE_MATCH, setSetting,
+  isExcluded, ListFilters, Memory, newId, now, PHRASE_MATCH, scrubHiddenLinks, setSetting,
 } from "./vault/types";
 import { migrateVault } from "./vault/schema";
 import { earliestJobAt, enqueueIndexJobs } from "./vault/jobs";
@@ -45,7 +45,7 @@ import {
 } from "./vault/sessions";
 import {
   approveSkill as doApproveSkill, createSkill as doCreateSkill, deleteSkill as doDeleteSkill,
-  getActiveSkillByQuery, getSkillById, listActiveSkills as queryActiveSkills,
+  getActiveSkillByQuery, getActiveSkillBySlug, getSkillById, listActiveSkills as queryActiveSkills,
   listActiveSkillSummaries as queryActiveSkillSummaries, listSkills as querySkills,
   proposeSkill as doProposeSkill, rejectSkill as doRejectSkill, updateSkill as doUpdateSkill,
 } from "./vault/skills";
@@ -100,7 +100,12 @@ export class MemoryVault extends DurableObject<Env> {
   // ---------- per-grant OAuth policies ----------
   async getGrantPolicy(grantId: string) { return queryGrantPolicy(this.sql, grantId); }
   async listGrantPolicies() { return queryGrantPolicies(this.sql); }
-  async upsertGrantPolicy(grantId: string, patch: GrantPolicyPatch, actor = "ui") { return doUpsertGrantPolicy(this.sql, grantId, patch, actor); }
+  async upsertGrantPolicy(
+    grantId: string,
+    patch: GrantPolicyPatch,
+    actor = "ui",
+    defaults?: { displayName?: string | null; writeMode?: "default" | "propose_only" | "read_only" },
+  ) { return doUpsertGrantPolicy(this.sql, grantId, patch, actor, defaults); }
   async deleteGrantPolicy(grantId: string) { doDeleteGrantPolicy(this.sql, grantId); return { ok: true }; }
   async resolveEffectivePolicy(grantId: string, defaults?: { displayName?: string | null; writeMode?: "default" | "propose_only" | "read_only" }) {
     return doResolveEffectivePolicy(this.sql, grantId, defaults);
@@ -206,13 +211,17 @@ export class MemoryVault extends DurableObject<Env> {
       id, content, type, input.source ?? null, hash, t, t, input.similar_to ?? null, input.provenance ?? null, input.seen_count ?? null,
     );
     this.audit("remember", id, input.actor, { type, status: "proposed", provenance: input.provenance, seen_count: input.seen_count, session: true });
-    await this.afterInsert(id, hash);
+    await this.afterInsert(id, hash, { excludePrivate: true });
     return { ok: true, id };
   }
 
   /** Queue background labeling, tagging, merge check, area promotion, indexing, and alarm for a newly inserted memory. */
-  private async afterInsert(id: string, hash: string, opts?: { area?: string; extraIndexIds?: string[] }) {
-    labelMemoryArea(this.sql, id, opts?.area !== undefined ? { explicit: opts.area } : undefined);
+  private async afterInsert(id: string, hash: string, opts?: { area?: string; extraIndexIds?: string[]; excludeAreas?: string[]; excludePrivate?: boolean }) {
+    labelMemoryArea(this.sql, id, {
+      ...(opts?.area !== undefined ? { explicit: opts.area } : {}),
+      ...(opts?.excludeAreas?.length ? { excludeAreas: opts.excludeAreas } : {}),
+      ...(opts?.excludePrivate ? { excludePrivate: true } : {}),
+    });
     queueTag(this.sql, id, hash);
     enqueueMerge(this.sql, id);
     doPromoteAreas(this.sql);
@@ -244,12 +253,19 @@ export class MemoryVault extends DurableObject<Env> {
     const actor = input.actor ?? "agent";
     const excludedAreas = new Set(input.excludeAreas ?? []);
     const isHidden = (a: string | null) => excludedAreas.size > 0 && (a === null ? excludedAreas.has("general") : excludedAreas.has(a));
+    const allAreas = areaDefs(this.sql);
+    const effectiveArea: string | undefined = input.area;
     if (input.area !== undefined && input.area.trim()) {
       const lower = input.area.trim().toLowerCase();
-      if (lower === "general" && excludedAreas.has("general")) return { ok: false, error: "area not permitted for this app" };
+      if (lower === "general" && excludedAreas.has("general")) return { ok: false, error: "area not available" };
       const norm = normalizeArea(input.area);
-      const target = norm ? resolveArea(norm, areaDefs(this.sql)) ?? norm : null;
-      if (target && excludedAreas.has(target)) return { ok: false, error: "area not permitted for this app" };
+      const resolved = norm ? resolveArea(norm, allAreas) : null;
+      if (excludedAreas.size > 0 && resolved && excludedAreas.has(resolved)) {
+        // Refuse rather than fall back to general: content meant for a private area must never land somewhere
+        // every app can read. Unknown names still save (as a hint), so this reveals that a hidden name exists;
+        // that small oracle is accepted (docs/SECURITY-AUDIT.md, M2).
+        return { ok: false, error: "area not available" };
+      }
     }
     const content = (input.content ?? "").trim();
     if (!content) return { ok: false, error: "content is empty" };
@@ -265,32 +281,57 @@ export class MemoryVault extends DurableObject<Env> {
     }
     if (meta) return { ok: false, error: meta.error };
     const hash = await contentHash(content);
-    if (this.isExcluded(hash)) return { ok: false, status: "excluded", error: "Content matches a forget/exclusion record and was not stored." };
-
-    let supersedes: string | null = null;
-    if (input.supersedes) {
-      const old = this.get(input.supersedes);
-      if (!old || isHidden(old.area)) return { ok: false, error: `supersedes: memory ${input.supersedes} not found` };
-      supersedes = old.id;
-    }
     const type: MemoryType = isMemoryType(input.type) ? input.type : "note";
     let status: MemoryStatus = this.approvalMode() === "auto" ? "active" : "proposed";
     if (input.status === "proposed") status = "proposed";
     if (input.status === "active" && actor === "ui") status = "active"; // only the owner (UI) may force active
+    if (this.isExcluded(hash)) {
+      // Refuse honestly. Restricted apps get a generic reply without naming the forget record; they can still tell
+      // that exact wording was refused, an accepted risk (docs/SECURITY-AUDIT.md, L1).
+      if (excludedAreas.size > 0) return { ok: false, status: "not_stored", error: "Memory was not stored." };
+      return { ok: false, status: "excluded", error: "Content matches a forget/exclusion record and was not stored." };
+    }
+
+    let supersedes: string | null = null;
+    let supersededArea: string | null = null;
+    if (input.supersedes) {
+      const old = this.get(input.supersedes);
+      if (!old || isHidden(old.area)) return { ok: false, error: `supersedes: memory ${input.supersedes} not found` };
+      supersedes = old.id;
+      supersededArea = old.area;
+    }
     // In review mode a superseding write waits for approval; in auto mode it takes effect and the old one becomes history.
 
-    // Identical wording already stored. A plain repeat is a no-op, but a replacement or a restated old fact
-    // is a lifecycle change, so it still has to happen.
-    const dup = this.findByHash(hash);
+    // Identical wording already stored (visibility-aware: hidden matches are invisible to restricted apps).
+    const dup = findByHash(this.sql, hash, input.excludeAreas);
     let note: string | undefined;
     if (dup) {
-      if (isHidden(dup.area)) {
-        return { ok: true, duplicate: true, message: "Identical memory already exists." };
-      }
-      const handled = await this.handleDuplicate(dup, supersedes, status, actor);
+      const handled = await this.handleDuplicate(dup, supersedes, status, actor, isHidden);
       if (handled.done) return handled.response;
       supersedes = handled.supersedes;
+      if (supersedes) supersededArea = this.get(supersedes)?.area ?? null;
       note = handled.note;
+    }
+
+    // Re-authorize any resolved replacement target immediately before mutating.
+    if (supersedes) {
+      const targetMem = this.get(supersedes);
+      if (!targetMem || isHidden(targetMem.area)) {
+        return { ok: false, error: `supersedes: memory ${supersedes} not found` };
+      }
+      supersededArea = targetMem.area;
+    }
+
+    // Validate the final destination area before inserting or committing side effects.
+    const permittedAreas = excludedAreas.size ? allAreas.filter((a) => !excludedAreas.has(a.name)) : allAreas;
+    const inheritedArea = supersededArea && !excludedAreas.has(supersededArea) ? supersededArea : null;
+    const planned = pickArea(
+      { content, type, source: input.source ?? null },
+      { explicit: effectiveArea, inherited: inheritedArea },
+      permittedAreas,
+    );
+    if (isHidden(planned.area)) {
+      return { ok: false, error: "area not available" };
     }
 
     // Agents' new wording is checked first; the owner's own writes, and memories the owner asked for, are not.
@@ -313,25 +354,47 @@ export class MemoryVault extends DurableObject<Env> {
       status === "active" && actor === "ui" ? t : null, t, t);
     if (supersedes && status === "active") this.markSuperseded(supersedes, id, actor);
     this.audit("remember", id, actor, { type, status, supersedes });
-    const idx = await this.afterInsert(id, hash, { area: input.area, extraIndexIds: supersedes ? [supersedes] : undefined });
-    const area = this.get(id)?.area ?? null;
+    const idx = await this.afterInsert(id, hash, {
+      area: effectiveArea,
+      excludeAreas: input.excludeAreas,
+      extraIndexIds: supersedes ? [supersedes] : undefined,
+    });
+    const rawArea = this.get(id)?.area ?? null;
+    const area = rawArea && !isHidden(rawArea) ? rawArea : null;
     return { ok: true, id, status, type, supersedes, ...(area ? { area } : {}), ...(note ? { note } : {}), ...idx };
   }
 
-  private async handleDuplicate(dup: Memory, supersedes: string | null, status: MemoryStatus, actor: string) {
+  private async handleDuplicate(
+    dup: Memory,
+    supersedes: string | null,
+    status: MemoryStatus,
+    actor: string,
+    isHidden: (a: string | null) => boolean,
+  ) {
     const existing = { ok: true, duplicate: true, id: dup.id, status: dup.status, message: "Identical memory already exists." };
     if (supersedes === dup.id) return { done: true as const, response: existing };
     if (dup.status === "superseded") {
       // Restating wording that was replaced makes it current again, replacing whatever replaced it.
-      const target = supersedes ?? this.currentReplacement(dup.id);
+      const inferred = supersedes ? null : this.currentReplacement(dup.id);
+      if (inferred) {
+        const targetMem = this.get(inferred);
+        if (!targetMem || isHidden(targetMem.area)) {
+          // Hidden replacement: store a new standalone visible row without touching or exposing the hidden record.
+          return { done: false as const, supersedes: null, note: undefined };
+        }
+      }
+      const target = supersedes ?? inferred;
       if (!target) return { done: true as const, response: existing };
       return { done: false as const, supersedes: target, note: `This wording was replaced earlier (${dup.id}); stored again so it replaces ${target}.` };
     }
     if (!supersedes) return { done: true as const, response: existing };
     if (dup.status === "proposed") {
       // Already waiting for approval: approving it will also retire the old memory.
-      if (dup.supersedes && dup.supersedes !== supersedes)
-        return { done: true as const, response: { ok: false, duplicate: true, id: dup.id, status: dup.status, error: `Identical memory ${dup.id} is pending approval and already set to replace ${dup.supersedes}.` } };
+      if (dup.supersedes && dup.supersedes !== supersedes) {
+        const existingTarget = this.get(dup.supersedes);
+        const targetLabel = existingTarget && !isHidden(existingTarget.area) ? ` ${dup.supersedes}` : " another memory";
+        return { done: true as const, response: { ok: false, duplicate: true, id: dup.id, status: dup.status, error: `Identical memory ${dup.id} is pending approval and already set to replace${targetLabel}.` } };
+      }
       this.sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, supersedes, dup.id);
       this.audit("link_supersedes", dup.id, actor, { supersedes });
       return { done: true as const, response: { ...existing, supersedes, message: `Identical memory is already pending approval; approving it will also replace ${supersedes}.` } };
@@ -459,7 +522,7 @@ export class MemoryVault extends DurableObject<Env> {
     const total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories ${w}`, ...args).one().n as number;
     const rows = this.sql.exec(`SELECT ${COLS} FROM memories ${w} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
       ...args, Math.max(1, Math.min(limit, 500)), Math.max(offset, 0)).toArray().map((r) => hydrateMemory(r)!);
-    return { total, limit, offset, memories: rows };
+    return { total, limit, offset, memories: scrubHiddenLinks(this.sql, rows, filters.excludeAreas) };
   }
 
   async getMemory(id: string) { return this.get(id); }
@@ -490,8 +553,9 @@ export class MemoryVault extends DurableObject<Env> {
       nextId = next.id;
     }
     const rawSimilar = start.similar_to && !seen.has(start.similar_to) ? this.get(start.similar_to) : null;
-    const similar = rawSimilar && !isHidden(rawSimilar) ? rawSimilar : null;
-    return { ok: true, id: start.id, chain: [...before, start, ...after], ...(similar ? { similar } : {}) };
+    const similar = rawSimilar && !isHidden(rawSimilar) ? scrubHiddenLinks(this.sql, [rawSimilar], opts?.excludeAreas)[0] : null;
+    const chain = scrubHiddenLinks(this.sql, [...before, start, ...after], opts?.excludeAreas);
+    return { ok: true, id: start.id, chain, ...(similar ? { similar } : {}) };
   }
 
   /** Confirm a memory is still current (refreshes updated_at and confirmed_at without re-embedding). */
@@ -712,7 +776,7 @@ export class MemoryVault extends DurableObject<Env> {
         newId("excl"), m.content_hash, `forgotten ${m.type} (${input.id ? "by id" : "by phrase"})`, t);
       this.audit("forget", m.id, actor); // content-free on purpose
     }
-    if (!input.id && input.query) {
+    if (!input.id && input.query && !input.excludeAreas?.length) {
       this.sql.exec(`DELETE FROM staged_candidates WHERE ${PHRASE_MATCH}`, input.query.trim());
     }
     await this.indexNow(targets.map((m) => m.id));
@@ -881,8 +945,27 @@ export class MemoryVault extends DurableObject<Env> {
       this.sql.exec(`INSERT OR IGNORE INTO revoked_grants(grant_id, client_id, revoked_at) VALUES (?, ?, ?)`, g.grant_id, g.client_id ?? null, t);
     return { ok: true };
   }
-  async isGrantRevoked(grantId: string) {
-    return this.sql.exec(`SELECT 1 FROM revoked_grants WHERE grant_id = ? LIMIT 1`, grantId).toArray().length > 0;
+  /** Record a client-level revocation tombstone so grants missed by KV pagination or rotated concurrently are still refused. */
+  async recordRevokedClient(clientId: string) {
+    if (!clientId.trim()) return { ok: false };
+    this.sql.exec(`INSERT OR IGNORE INTO revoked_clients(client_id, revoked_at) VALUES (?, ?)`, clientId.trim(), now());
+    return { ok: true };
+  }
+  async isGrantRevoked(grantId: string, clientId?: string | null) {
+    if (this.sql.exec(`SELECT 1 FROM revoked_grants WHERE grant_id = ? LIMIT 1`, grantId).toArray().length > 0) return true;
+    if (clientId && this.sql.exec(`SELECT 1 FROM revoked_clients WHERE client_id = ? LIMIT 1`, clientId).toArray().length > 0) return true;
+    return false;
+  }
+  /** Atomically consume an OAuth consent handle (single-use) inside the single-threaded Durable Object. */
+  async consumeConsentHandle(handle: string): Promise<boolean> {
+    if (!handle.trim()) return false;
+    const hash = await sha256Hex(handle);
+    const cutoff = new Date(Date.now() - 3600_000).toISOString();
+    this.sql.exec(`DELETE FROM consumed_consents WHERE consumed_at < ?`, cutoff);
+    // Synchronous check-and-insert in DO SQLite: no await between SELECT and INSERT, so concurrent POSTs serialize cleanly.
+    if (this.sql.exec(`SELECT 1 FROM consumed_consents WHERE handle_hash = ? LIMIT 1`, hash).toArray().length > 0) return false;
+    this.sql.exec(`INSERT INTO consumed_consents(handle_hash, consumed_at) VALUES (?, ?)`, hash, now());
+    return true;
   }
   async revokedGrantIds() {
     return this.sql.exec(`SELECT grant_id FROM revoked_grants`).toArray().map((r) => r.grant_id as string);
@@ -972,9 +1055,10 @@ export class MemoryVault extends DurableObject<Env> {
   async listActiveSkills() { return queryActiveSkills(this.sql); }
   async listActiveSkillSummaries() { return queryActiveSkillSummaries(this.sql); }
   async getSkill(id: string) { return getSkillById(this.sql, id); }
-  async getActiveSkill(query: string) { return getActiveSkillByQuery(this.sql, query); }
+  async getActiveSkill(query: string, opts?: { denySlugs?: string[] }) { return getActiveSkillByQuery(this.sql, query, opts); }
+  async getActiveSkillBySlug(slug: string) { return getActiveSkillBySlug(this.sql, slug); }
   async createSkill(input: Parameters<typeof doCreateSkill>[1], actor = "ui") { return doCreateSkill(this.sql, input, actor); }
-  async proposeSkill(input: Parameters<typeof doProposeSkill>[1], actor = "mcp") { return doProposeSkill(this.sql, input, actor); }
+  async proposeSkill(input: Parameters<typeof doProposeSkill>[1], actor = "mcp", opts?: { denySlugs?: string[] }) { return doProposeSkill(this.sql, input, actor, opts); }
   async updateSkill(id: string, patch: Parameters<typeof doUpdateSkill>[2], actor = "ui") { return doUpdateSkill(this.sql, id, patch, actor); }
   async approveSkill(id: string, overrides?: Parameters<typeof doApproveSkill>[2], actor = "ui") { return doApproveSkill(this.sql, id, overrides, actor); }
   async rejectSkill(id: string, actor = "ui") { return doRejectSkill(this.sql, id, actor); }

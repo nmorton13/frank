@@ -170,4 +170,93 @@ describe("MCP resources, get_history tool, and new dashboard APIs", () => {
     expect(h2.status).toBe(503);
     expect(await h2.json()).toMatchObject({ ok: false, index: { failing: 1, last_error: "boom" } });
   });
+
+  it("M6 & OAuth hardening: rejects missing Origin, bad PKCE challenge, concurrent consent reuse, and deleted client tombstones", async () => {
+    const w = createWorker();
+    const reg = await w.register("Hardened Client");
+
+    // 1. Malformed PKCE code_challenge (too short) is rejected
+    const badPkce = new URLSearchParams({
+      response_type: "code",
+      client_id: reg.client_id,
+      redirect_uri: "http://localhost:9999/callback",
+      code_challenge: "too-short",
+      code_challenge_method: "S256",
+    }).toString();
+    const badPkceRes = await w.call(`/authorize?${badPkce}`);
+    expect(badPkceRes.status).toBe(400);
+
+    // 2. Missing Origin on /authorize POST is rejected (403)
+    const auth = await w.authQuery(reg.client_id);
+    const consent = await w.openConsent(auth.q);
+    const noOrigin = await w.call(`/authorize?${auth.q}`, {
+      method: "POST",
+      headers: { cookie: consent.cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ handle: consent.handle, decision: "approve" }).toString(),
+    });
+    expect(noOrigin.status).toBe(403);
+
+    // 3. Concurrent POSTs with the same consent handle: only ONE succeeds (atomic DO consumption)
+    const postInit: RequestInit = {
+      method: "POST",
+      headers: { origin: "http://localhost:8787", cookie: consent.cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ handle: consent.handle, decision: "approve" }).toString(),
+    };
+    const [p1, p2] = await Promise.all([w.call(`/authorize?${auth.q}`, postInit), w.call(`/authorize?${auth.q}`, postInit)]);
+    const statuses = [p1.status, p2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([302, 400]);
+
+    // 4. Client deletion tombstone blocks /mcp even if grant wasn't individually listed in revoked_grants
+    const app = await w.connect("Deleted Client");
+    await w.h.vault.recordRevokedClient(app.client_id);
+    const blocked = await w.call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${app.access}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(blocked.status).toBe(401);
+  });
+
+  it("Dashboard XSS & CSP hardening: validates backup source_url schemes, strips inline handlers, and enforces nonce CSP", async () => {
+    const w = createWorker();
+    const uiRes = await w.call("/");
+    expect(uiRes.status).toBe(200);
+    const csp = uiRes.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("base-uri 'none'");
+    expect(csp).toContain("form-action 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toMatch(/script-src 'nonce-[0-9a-f]+'/);
+    expect(csp).not.toContain("script-src 'unsafe-inline'");
+
+    const body = await uiRes.text();
+    const nonce = csp.match(/script-src 'nonce-([0-9a-f]+)'/)![1];
+    expect(body).toContain(`<script nonce="${nonce}">`);
+    expect(body).not.toMatch(/\son(click|change|submit|input|keydown|keyup)=/i);
+    expect(body).toContain("safeHttpUrl");
+
+    // Backup restore rejects javascript: source_url on skills
+    const backup = await w.h.vault.backup();
+    const badBackup = {
+      ...backup,
+      skills: [
+        {
+          id: "skl_xss1",
+          slug: "xss-skill",
+          name: "XSS Skill",
+          description: "Bad URL test",
+          content: "Body",
+          status: "active",
+          enabled: 1,
+          source_url: "javascript:alert(1)",
+          source: "ui",
+          reason: null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      ],
+    };
+    const restoreRes = await w.h.vault.restore(badBackup, { replace: true }, "ui");
+    expect(restoreRes.ok).toBe(false);
+  });
 });

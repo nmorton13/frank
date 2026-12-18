@@ -9,10 +9,18 @@ import { listIncludes } from "./helpers";
 let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 let jwksFor = "";
 
-/** Team domain normalized to "https://<team>.cloudflareaccess.com" (no trailing slash). */
+/** Team domain normalized to "https://<team>.cloudflareaccess.com" (no trailing slash). Rejects non-HTTPS schemes. */
 function teamDomain(env: Env): string {
   const d = (env.ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
-  return d && !/^https?:\/\//.test(d) ? `https://${d}` : d;
+  if (!d) return "";
+  const candidate = !/^[a-z][a-z0-9+.-]*:\/\//i.test(d) ? `https://${d}` : d;
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== "https:" || !u.hostname) return "";
+    return u.origin;
+  } catch {
+    return "";
+  }
 }
 
 export function accessConfigured(env: Env): boolean {
@@ -33,7 +41,13 @@ export async function accessIdentity(req: Request, env: Env): Promise<AccessIden
     jwksFor = issuer;
   }
   try {
-    const { payload } = await jwtVerify(token, jwks, { issuer, audience: env.ACCESS_AUD, algorithms: ["RS256"] });
+    const { payload } = await jwtVerify(token, jwks, {
+      issuer,
+      audience: env.ACCESS_AUD,
+      algorithms: ["RS256"],
+      requiredClaims: ["exp", "iat"],
+    });
+    if (typeof payload.exp !== "number" || typeof payload.iat !== "number") return null;
     if (listIncludes(payload.email, env.ACCESS_ALLOWED_EMAILS)) return { email: String(payload.email).toLowerCase() };
     // Service-token JWTs carry the token's client ID as common_name and no email.
     if (!payload.email && listIncludes(payload.common_name, env.ACCESS_SERVICE_TOKENS)) return { serviceToken: String(payload.common_name) };

@@ -297,6 +297,10 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   if (!areaCols19.includes("private")) {
     sql.exec(`ALTER TABLE areas ADD COLUMN private INTEGER NOT NULL DEFAULT 0`);
   }
+  // v20: monotonic summary_version for CAS on area summaries so in-flight generations cannot republish stale summaries.
+  if (!areaCols19.includes("summary_version")) {
+    sql.exec(`ALTER TABLE areas ADD COLUMN summary_version INTEGER NOT NULL DEFAULT 0`);
+  }
   sql.exec(`CREATE TABLE IF NOT EXISTS grant_policies (
     grant_id TEXT PRIMARY KEY,
     display_name TEXT,
@@ -306,4 +310,7 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
     denied_skills TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
   )`);
+  // v21: atomic single-use consent handles and client-level revocation tombstones.
+  sql.exec(`CREATE TABLE IF NOT EXISTS consumed_consents (handle_hash TEXT PRIMARY KEY, consumed_at TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS revoked_clients (client_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL)`);
 }

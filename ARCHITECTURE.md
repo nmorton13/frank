@@ -25,7 +25,7 @@ All AI and vector calls go through [src/vault/ai.ts](src/vault/ai.ts), switching
   - `reranker` calls `${JUDGE_BASE_URL}/rerank` (e.g. `llama-server --reranking` with `bge-reranker-v2-m3`, applying batch sigmoid normalization when logits fall outside `[0, 1]`) for fast recall relevance, and falls back to `CHAT_MODEL` for contradiction checks.
   - `llm` sends batched JSON probability prompts to `JUDGE_MODEL` (60 candidates/batch) for both relevance and contradictions.
   - `off` skips judging and relies on hybrid cosine + FTS5 BM25 scoring.
-- **Local auth & Tailscale Serve:** `DEV_OWNER_EMAIL` signs in `localhost`/`127.0.0.1` (and any hostname explicitly listed in `DEV_ALLOWED_HOSTS`, e.g. a private `tailscale serve` `.ts.net` hostname). Optional `LOCAL_MCP_NO_AUTH=1` bypasses OAuth for `/mcp` on those trusted local hosts only.
+- **Local auth & Tailscale Serve:** `DEV_OWNER_EMAIL` signs in `localhost`/`127.0.0.1` when Cloudflare Access is not configured (disabled unconditionally whenever Access is configured). Non-loopback `DEV_ALLOWED_HOSTS` (e.g. a private `tailscale serve` `.ts.net` hostname) and optional `LOCAL_MCP_NO_AUTH=1` additionally require explicit `ALLOW_DEV_AUTH=1`; local agents use OAuth 2.1 by default.
 - **Portable backups:** `backupVault` stamps the active `embed_model`, and `restoreVault` preserves vectors when models match (enforcing 768 dims only on Vectorize) or automatically queues background re-embedding when moving between Cloudflare and a different local embedding model.
 
 ## Hybrid recall & Clef judging

@@ -70,17 +70,17 @@
   <span id="counts" class="meta"></span>
   <label class="row">Approval
     <select id="mode"><option value="review">review</option><option value="auto">auto</option></select></label>
-  <button class="sm" onclick="exp('md')">Export MD</button><button class="sm" onclick="exp('json')">Export JSON</button>
+  <button class="sm" data-action="export" data-arg="md">Export MD</button><button class="sm" data-action="export" data-arg="json">Export JSON</button>
   <a href="/cdn-cgi/access/logout"><button class="sm" title="Sign out of Cloudflare Access in this browser">Sign out</button></a>
 </header>
 <nav class="tabs" role="tablist">
-  <button data-tab="inbox" class="active" onclick="showTab('inbox')">Inbox <span id="b_inbox" class="badge" style="display:none"></span></button>
-  <button data-tab="memories" onclick="showTab('memories')">Memories</button>
-  <button data-tab="areas" onclick="showTab('areas')">Areas</button>
-  <button data-tab="skills" onclick="showTab('skills')">Skills <span id="b_skills" class="pill" style="display:none;margin-left:.25rem"></span></button>
-  <button data-tab="import" onclick="showTab('import')">Import &amp; Backup</button>
-  <button data-tab="activity" onclick="showTab('activity')">Activity</button>
-  <button data-tab="settings" onclick="showTab('settings')">Settings &amp; Guide</button>
+  <button data-tab="inbox" class="active" data-action="show-tab" data-arg="inbox">Inbox <span id="b_inbox" class="badge" style="display:none"></span></button>
+  <button data-tab="memories" data-action="show-tab" data-arg="memories">Memories</button>
+  <button data-tab="areas" data-action="show-tab" data-arg="areas">Areas</button>
+  <button data-tab="skills" data-action="show-tab" data-arg="skills">Skills <span id="b_skills" class="pill" style="display:none;margin-left:.25rem"></span></button>
+  <button data-tab="import" data-action="show-tab" data-arg="import">Import &amp; Backup</button>
+  <button data-tab="activity" data-action="show-tab" data-arg="activity">Activity</button>
+  <button data-tab="settings" data-action="show-tab" data-arg="settings">Settings &amp; Guide</button>
 </nav>
 <main>
   <!-- INBOX -->
@@ -126,12 +126,12 @@
         <select id="fstatus"><option value="">active+proposed</option><option>active</option><option>proposed</option><option>superseded</option><option>rejected</option></select>
         <select id="farea" title="With a search, matches in this area rank first; without one, only this area is listed"><option value="">all areas</option><option value="general">general</option></select>
         <label class="row meta" title="Run agent-style recall (Clef relevance judging + full area / summary / general preferences)"><input type="checkbox" id="agentview"> Agent view</label>
-        <button class="p" onclick="page=0;loadList()">Search</button>
+        <button class="p" data-action="search">Search</button>
       </div>
       <div id="recallmeta" style="margin-top:.5rem"></div>
       <details style="margin:.6rem 0"><summary>Add a memory</summary>
         <div class="row" style="margin-top:.4rem"><textarea id="newc" rows="2" placeholder="One standalone fact…"></textarea>
-        <select id="newt"></select><select id="newa" title="Assign an area immediately (use for Private areas like health)"><option value="">auto area</option><option value="general">general</option></select><button class="p" onclick="addOne()">Add (active)</button></div></details>
+        <select id="newt"></select><select id="newa" title="Assign an area immediately (use for Private areas like health)"><option value="">auto area</option><option value="general">general</option></select><button class="p" data-action="add-one">Add (active)</button></div></details>
       <div id="list"></div>
       <div id="pager" class="row" style="margin-top:.8rem;justify-content:space-between"></div>
     </section>
@@ -146,7 +146,7 @@
         <input id="new_area_name" placeholder="New area name (e.g. health)…" style="width:14rem">
         <input id="new_area_desc" placeholder="Description (optional, e.g. Personal medical history, meds, labs)…" maxlength="240" style="flex:1;min-width:200px">
         <label class="row meta"><input type="checkbox" id="new_area_private"> Private</label>
-        <button class="p sm" onclick="createAreaUi()">Create area</button>
+        <button class="p sm" data-action="create-area">Create area</button>
       </div>
       <div id="areas" class="muted">Loading…</div>
       <div id="removed" class="meta" style="margin-top:.4rem"></div>
@@ -168,7 +168,7 @@
         <div style="margin-top:.6rem;display:grid;gap:.5rem">
           <div class="row">
             <input id="sk_url" placeholder="GitHub or raw SKILL.md URL (e.g. https://github.com/cursor/plugins/blob/main/pstack/skills/reframe/SKILL.md)" style="flex:1;min-width:260px">
-            <button class="sm" onclick="importSkillUrl()">Fetch URL</button>
+            <button class="sm" data-action="skill-import-url">Fetch URL</button>
           </div>
           <div class="row">
             <input id="sk_slug" placeholder="slug (e.g. reframe)" style="width:180px">
@@ -177,8 +177,8 @@
           </div>
           <textarea id="sk_content" rows="8" placeholder="Full markdown instructions (or paste a full SKILL.md with YAML frontmatter and click Save)"></textarea>
           <div class="row">
-            <button class="p" onclick="saveNewSkill()">Save skill (active)</button>
-            <button class="sm" onclick="clearSkillForm()">Clear</button>
+            <button class="p" data-action="skill-save-new">Save skill (active)</button>
+            <button class="sm" data-action="skill-clear-form">Clear</button>
             <span id="sk_status" class="meta"></span>
           </div>
         </div>
@@ -193,7 +193,7 @@
     <section>
       <h2>Import</h2>
       <textarea id="paste" rows="6" placeholder="Paste markdown / plain text / JSON array. Split on '---', blank lines, or bullet lines."></textarea>
-      <div class="row" style="margin-top:.4rem"><input id="psrc" placeholder="source (e.g. ChatGPT memories)"><button class="p" onclick="bulk()">Import</button><span id="pres" class="meta"></span></div>
+      <div class="row" style="margin-top:.4rem"><input id="psrc" placeholder="source (e.g. ChatGPT memories)"><button class="p" data-action="bulk-import">Import</button><span id="pres" class="meta"></span></div>
       <h2 style="margin-top:1rem">Batches</h2><div id="batches" class="muted"></div>
     </section>
 
@@ -201,9 +201,9 @@
       <h2>Backup &amp; Restore</h2>
       <p class="meta" style="margin-top:0">A backup holds the whole vault: every memory with its history and ids, areas and summaries, forgotten-text fingerprints, import batches, the guide and its versions, settings, and the activity log. Keep copies outside Cloudflare.</p>
       <div class="row">
-        <button class="p" onclick="location.href='/api/backup'">Download backup</button>
-        <button onclick="location.href='/api/backup?embeddings=0'">Download without embeddings</button>
-        <label>Restore from file <input id="restorefile" type="file" accept="application/json,.json" onchange="restoreBackup(this)"></label>
+        <button class="p" data-action="download-backup" data-arg="full">Download backup</button>
+        <button data-action="download-backup" data-arg="no-emb">Download without embeddings</button>
+        <label>Restore from file <input id="restorefile" type="file" accept="application/json,.json"></label>
       </div>
     </section>
 
@@ -230,7 +230,7 @@
     </section>
     <section>
       <h2>Activity log
-        <select id="faudit" style="margin-left:auto" onchange="renderAudit()">
+        <select id="faudit" style="margin-left:auto">
           <option value="">all actions</option>
           <option value="writes">writes (remember / update / approve / delete / forget)</option>
           <option value="quality_reject">quality_reject</option>
@@ -240,7 +240,7 @@
           <option value="conflict">conflicts</option>
           <option value="oauth">oauth</option>
         </select>
-        <button class="sm" onclick="loadAudit()">Refresh</button>
+        <button class="sm" data-action="load-audit">Refresh</button>
       </h2>
       <div id="audit" class="muted">Loading…</div>
     </section>
@@ -255,7 +255,7 @@
     </section>
 
     <section>
-      <h2>Vault Health (Doctor) <span id="docbadge" class="pill">…</span><span style="flex:1"></span><button class="sm" onclick="loadDoctor()">Refresh</button></h2>
+      <h2>Vault Health (Doctor) <span id="docbadge" class="pill">…</span><span style="flex:1"></span><button class="sm" data-action="load-doctor">Refresh</button></h2>
       <p class="meta" style="margin-top:0">Checks background queues, embedding drift, stale area summaries, and Inbox debt.</p>
       <div id="doctor" class="muted">Loading…</div>
     </section>
@@ -270,19 +270,19 @@
         <label>Session dumps <input id="r_session_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Staged candidates <input id="r_staged_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Project staleness <input id="r_project_stale_days" type="number" min="0" max="3650" style="width:6em"> days</label>
-        <button class="p" onclick="saveRetention()">Save</button><button onclick="cleanupNow()">Clean up now</button>
+        <button class="p" data-action="save-retention">Save</button><button data-action="cleanup-now">Clean up now</button>
       </div>
       <div id="lastclean" class="meta" style="margin-top:.4rem"></div>
-      <div class="row" style="margin-top:.6rem"><span id="indexstatus" class="meta" style="flex:1"></span><button onclick="rebuildIndex()">Rebuild search index</button></div>
+      <div class="row" style="margin-top:.6rem"><span id="indexstatus" class="meta" style="flex:1"></span><button data-action="rebuild-index">Rebuild search index</button></div>
     </section>
 
     <section>
       <h2>Operating Guide <span id="gver" class="pill"></span></h2>
       <textarea id="guide" rows="18" style="font-family:ui-monospace,monospace;font-size:12.5px"></textarea>
       <div class="row" style="margin-top:.4rem">
-        <button class="p" onclick="saveGuide()">Save new version</button>
-        <button onclick="compareDefaultGuide()">Compare with latest default</button>
-        <button onclick="loadDefaultGuide()" title="Put the guide that ships with the deployed code into the editor. Nothing is saved until you click Save.">Load latest default</button>
+        <button class="p" data-action="save-guide">Save new version</button>
+        <button data-action="compare-default-guide">Compare with latest default</button>
+        <button data-action="load-default-guide" title="Put the guide that ships with the deployed code into the editor. Nothing is saved until you click Save.">Load latest default</button>
         <span id="gmeta" class="meta"></span>
       </div>
       <div id="gdiff" style="display:none"></div>
@@ -299,6 +299,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = (s) => s ? new Date(s).toLocaleString() : "";
 const safeHost = (u) => { try { return u ? (new URL(u).host || u) : ""; } catch { return u || ""; } };
+const safeHttpUrl = (u) => { try { if (!u) return null; const p = new URL(String(u).trim()); return (p.protocol === "http:" || p.protocol === "https:") ? p.toString() : null; } catch { return null; } };
 function toast(t) { const e = $("toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast._t); toast._t = setTimeout(() => e.style.display = "none", 2600); }
 async function call(path, method, body) {
   const r = await fetch("/api" + path, { method: method || "GET", headers: body ? {"content-type":"application/json"} : {}, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" });
@@ -495,8 +496,8 @@ async function loadList() {
     const start = r.total ? offset + 1 : 0, end = Math.min(offset + r.memories.length, r.total);
     $("pager").innerHTML = r.total > PAGE_SIZE
       ? '<span class="meta">Showing ' + start + '–' + end + ' of ' + r.total + '</span><div class="row">' +
-        '<button class="sm" ' + (page <= 0 ? 'disabled' : '') + ' onclick="page--;loadList()">Previous</button>' +
-        '<button class="sm" ' + (offset + PAGE_SIZE >= r.total ? 'disabled' : '') + ' onclick="page++;loadList()">Next</button></div>'
+        '<button class="sm" ' + (page <= 0 ? 'disabled' : '') + ' data-action="page-prev">Previous</button>' +
+        '<button class="sm" ' + (offset + PAGE_SIZE >= r.total ? 'disabled' : '') + ' data-action="page-next">Next</button></div>'
       : '<span class="meta">' + r.total + ' total</span>';
   }
 }
@@ -585,7 +586,7 @@ async function loadApps() {
   const [apps, areasRes, skillsRes] = await Promise.all([
     call("/oauth/grants"),
     allAreas.length ? Promise.resolve({ areas: allAreas }) : call("/areas"),
-    call("/skills?status=active&enabled=1"),
+    call("/skills?status=active"),
   ]);
   const areasList = areasRes.areas || [];
   if (areasList.length) allAreas = areasList;
@@ -611,7 +612,7 @@ async function loadApps() {
       ? sharedAreas.map((a) => '<label class="row meta" style="gap:.3rem"><input type="checkbox" data-deny-area="' + esc(a.name) + '"' + ((g.denied_areas || []).includes(a.name) ? ' checked' : '') + '> ' + esc(a.name) + '</label>').join("")
       : '<span class="meta">None</span>';
     const skillBoxes = skillsList.length
-      ? skillsList.map((s) => '<label class="row meta" style="gap:.3rem"><input type="checkbox" data-deny-skill="' + esc(s.slug) + '"' + ((g.denied_skills || []).includes(s.slug) ? ' checked' : '') + '> ' + esc(s.slug) + '</label>').join("")
+      ? skillsList.map((s) => '<label class="row meta" style="gap:.3rem"><input type="checkbox" data-deny-skill="' + esc(s.slug) + '"' + ((g.denied_skills || []).includes(s.slug) ? ' checked' : '') + '> ' + esc(s.slug) + (s.enabled ? '' : ' (disabled)') + '</label>').join("")
       : '<span class="meta">None</span>';
     return '<div class="mem" data-grant-id="' + esc(g.grant_id) + '">' +
       '<div class="row"><span style="flex:1"><b>' + esc(title) + '</b>' + orig + ' ' + badges +
@@ -655,7 +656,7 @@ async function loadGuide() {
   $("gver").textContent = "v" + g.version;
   $("gmeta").textContent = "updated " + fmt(g.updated_at) + " · " + g.history.length + " versions" + (g.newer_default ? " · newer default available" : "");
   $("ghist").innerHTML = g.history.map((h) => '<div class="row mem"><span style="flex:1"><b>v' + h.version + '</b> · ' + fmt(h.updated_at) + ' · ' + esc(h.actor || "") + ' · ' + h.chars + ' chars</span>' +
-    '<button class="sm" onclick="viewGuideVersion(' + Number(h.version) + ')">Load into editor</button></div>').join("");
+    '<button class="sm" data-action="view-guide-version" data-arg="' + Number(h.version) + '">Load into editor</button></div>').join("");
 }
 async function viewGuideVersion(v) {
   const r = await call("/guide/versions/" + v);
@@ -869,9 +870,9 @@ async function loadDoctor() {
     || (d.session_digest_jobs && d.session_digest_jobs.failing > 0);
   $("doctor").innerHTML = '<div class="meta" style="line-height:1.7">' + rows.map(esc).join("<br>") + '</div>' +
     '<div class="row" style="margin-top:.5rem">' +
-    (anyFailing ? '<button class="p sm" onclick="repairDoctor(\'retry_jobs\')">Retry failed jobs</button>' : '') +
-    (d.embedding_drift > 0 ? '<button class="p sm" onclick="repairDoctor(\'reembed_missing\')">Re-embed missing (' + d.embedding_drift + ')</button>' : '') +
-    (d.dirty_summaries > 0 ? '<button class="sm" onclick="repairDoctor(\'refresh_summaries\')">Refresh summaries (' + d.dirty_summaries + ')</button>' : '') +
+    (anyFailing ? '<button class="p sm" data-action="repair-doctor" data-arg="retry_jobs">Retry failed jobs</button>' : '') +
+    (d.embedding_drift > 0 ? '<button class="p sm" data-action="repair-doctor" data-arg="reembed_missing">Re-embed missing (' + d.embedding_drift + ')</button>' : '') +
+    (d.dirty_summaries > 0 ? '<button class="sm" data-action="repair-doctor" data-arg="refresh_summaries">Refresh summaries (' + d.dirty_summaries + ')</button>' : '') +
     '</div>';
 }
 async function repairDoctor(action) {
@@ -888,7 +889,12 @@ function renderProposedSkills(rows) {
   for (const s of rows) skillCache[s.id] = s;
   if (!rows.length) { $("proposed-skills").innerHTML = '<span class="muted">Nothing here.</span>'; return; }
   $("proposed-skills").innerHTML = rows.map((s) => {
-    const meta = [s.source && ("source: " + esc(s.source)), "proposed " + fmt(s.updated_at)].filter(Boolean).join(" · ");
+    const safeUrl = safeHttpUrl(s.source_url);
+    const meta = [
+      s.source && ("source: " + esc(s.source)),
+      "proposed " + fmt(s.updated_at),
+      safeUrl && ('proposed source URL: <a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">' + esc(safeHost(safeUrl)) + '</a>'),
+    ].filter(Boolean).join(" · ");
     const curBlock = s.existing_active
       ? '<div class="sim"><b>Replaces active skill <code>' + esc(s.slug) + '</code>:</b> ' + esc(s.existing_active.description) +
         '<details style="margin-top:.3rem"><summary class="meta">View current active instructions</summary><pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.existing_active.content) + '</pre></details></div>'
@@ -918,11 +924,12 @@ async function loadSkills() {
     return;
   }
   $("skills-list").innerHTML = rows.map((s) => {
+    const safeUrl = safeHttpUrl(s.source_url);
     const meta = [
       s.enabled && ('<code>skill://' + esc(s.slug) + '/SKILL.md</code>'),
       s.source && ("source: " + esc(s.source)),
       "updated " + fmt(s.updated_at),
-      s.source_url && ('<a href="' + esc(s.source_url) + '" target="_blank" rel="noopener">source URL</a>'),
+      safeUrl && ('<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">source URL</a>'),
     ].filter(Boolean).join(" · ");
     return '<div class="mem" data-skill-id="' + esc(s.id) + '">' +
       '<div class="row">' +
@@ -986,16 +993,36 @@ async function toggleSkill(id, enabled) {
 async function refetchSkill(id) {
   const s = skillCache[id];
   if (!s || !s.source_url) return;
-  const r = await call("/skills/import-url", "POST", { url: s.source_url, save: true, id });
-  if (r.ok) { toast("Skill updated from source URL"); refresh(); }
+  toast("Fetching preview from source URL…");
+  const r = await call("/skills/import-url", "POST", { url: s.source_url });
+  if (!r.ok || !r.parsed) { toast(r.error || "Fetch failed"); return; }
+  editSkill(id, false, {
+    name: r.parsed.name || s.name,
+    description: r.parsed.description || s.description,
+    content: r.parsed.content,
+    source_url: r.parsed.source_url || s.source_url,
+  });
 }
 
-function editSkill(id, andApprove) {
+function editSkill(id, andApprove, preview) {
   const s = skillCache[id];
   const card = document.querySelector('#tab-' + activeTab + ' [data-skill-id="' + CSS.escape(id) + '"]');
   if (!s || !card) return;
+  let diffHtml = "";
+  if (preview) {
+    const diff = simpleLineDiff(s.content || "", preview.content || "");
+    const changed = diff.some((d) => d.t !== "ctx");
+    diffHtml =
+      '<div class="meta" style="padding:.4rem .55rem;border:1px solid var(--b);border-radius:6px;background:var(--bg)">' +
+        '<b>Re-fetch preview</b> from <code>' + esc(preview.source_url || s.source_url || "") + '</code> — ' +
+        (changed ? 'review changes below and click <b>Save</b> to activate.' : 'no content changes detected.') +
+      '</div>' +
+      (changed ? '<pre class="summary-box" style="white-space:pre-wrap;max-height:180px;overflow:auto;margin:0">' +
+        diff.filter((d) => d.t !== "ctx").map((d) => (d.t === "add" ? "+ " : "- ") + esc(d.s)).join("\n") + '</pre>' : '');
+  }
   card.innerHTML =
     '<div style="display:grid;gap:.45rem">' +
+      diffHtml +
       '<div class="row">' +
         '<input class="es-slug" style="width:160px" placeholder="slug">' +
         '<input class="es-name" style="width:200px" placeholder="name">' +
@@ -1003,16 +1030,16 @@ function editSkill(id, andApprove) {
       '</div>' +
       '<textarea class="es-content" rows="10"></textarea>' +
       '<div class="row">' +
-        '<button class="p sm es-save">' + (andApprove ? 'Approve &amp; Save' : 'Save') + '</button>' +
+        '<button class="p sm es-save">' + (andApprove ? 'Approve &amp; Save' : (preview ? 'Confirm &amp; Save' : 'Save')) + '</button>' +
         '<button class="sm es-cancel">Cancel</button>' +
       '</div>' +
     '</div>';
   card.querySelector(".es-slug").value = s.slug;
-  card.querySelector(".es-name").value = s.name;
-  card.querySelector(".es-desc").value = s.description;
-  card.querySelector(".es-content").value = s.content;
-  card.querySelector(".es-cancel").onclick = refresh;
-  card.querySelector(".es-save").onclick = async () => {
+  card.querySelector(".es-name").value = preview ? preview.name : s.name;
+  card.querySelector(".es-desc").value = preview ? preview.description : s.description;
+  card.querySelector(".es-content").value = preview ? preview.content : s.content;
+  card.querySelector(".es-cancel").addEventListener("click", refresh);
+  card.querySelector(".es-save").addEventListener("click", async () => {
     const payload = {
       slug: card.querySelector(".es-slug").value,
       name: card.querySelector(".es-name").value,
@@ -1023,7 +1050,7 @@ function editSkill(id, andApprove) {
       ? await call("/skills/" + encodeURIComponent(id) + "/approve", "POST", payload)
       : await call("/skills/" + encodeURIComponent(id), "PATCH", payload);
     if (r.ok) { toast(andApprove ? "Skill approved" : "Skill updated"); refresh(); }
-  };
+  });
 }
 
 async function approveSkill(id) {
@@ -1170,8 +1197,33 @@ document.addEventListener("click", (e) => {
     case "skill-toggle": if (skillId) toggleSkill(skillId, arg === "1"); break;
     case "skill-refetch": if (skillId) refetchSkill(skillId); break;
     case "skill-delete": if (skillId) deleteSkill(skillId); break;
+    case "export": if (arg) exp(arg); break;
+    case "show-tab": if (arg) showTab(arg); break;
+    case "search": page = 0; loadList(); break;
+    case "add-one": addOne(); break;
+    case "create-area": createAreaUi(); break;
+    case "skill-import-url": importSkillUrl(); break;
+    case "skill-save-new": saveNewSkill(); break;
+    case "skill-clear-form": clearSkillForm(); break;
+    case "bulk-import": bulk(); break;
+    case "download-backup": location.href = arg === "no-emb" ? "/api/backup?embeddings=0" : "/api/backup"; break;
+    case "load-audit": loadAudit(); break;
+    case "load-doctor": loadDoctor(); break;
+    case "save-retention": saveRetention(); break;
+    case "cleanup-now": cleanupNow(); break;
+    case "rebuild-index": rebuildIndex(); break;
+    case "save-guide": saveGuide(); break;
+    case "compare-default-guide": compareDefaultGuide(); break;
+    case "load-default-guide": loadDefaultGuide(); break;
+    case "page-prev": page--; loadList(); break;
+    case "page-next": page++; loadList(); break;
+    case "view-guide-version": if (arg) viewGuideVersion(Number(arg)); break;
+    case "repair-doctor": if (arg) repairDoctor(arg); break;
   }
 });
+
+$("restorefile").addEventListener("change", (e) => restoreBackup(e.target));
+$("faudit").addEventListener("change", () => renderAudit());
 
 $("mode").onchange = async (e) => { await call("/settings", "PUT", { approval_mode: e.target.value }); toast("Approval mode: " + e.target.value); };
 $("q").onkeydown = (e) => { if (e.key === "Enter") { page = 0; loadList(); } };

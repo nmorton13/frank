@@ -207,8 +207,9 @@ EMBED_MODEL=qwen3-embedding:0.6b
 CHAT_MODEL=qwen3:8b
 # Optional: disable thinking tokens on reasoning models for short classification calls
 AI_REASONING_EFFORT=none
-# Optional: allow localhost MCP clients without OAuth (omit to use local OAuth 2.1)
-LOCAL_MCP_NO_AUTH=1
+# Optional: bypass OAuth for localhost MCP clients (omit to use local OAuth 2.1, recommended)
+# ALLOW_DEV_AUTH=1
+# LOCAL_MCP_NO_AUTH=1
 ```
 
 Start Frank on `http://localhost:8787`:
@@ -225,8 +226,8 @@ FRANK_STATE_DIR="$HOME/.frank/state" npm run dev:local
 
 - **Mix & match servers:** Override `EMBED_BASE_URL`, `CHAT_BASE_URL`, `QUALITY_BASE_URL`, `MERGE_BASE_URL`, or `JUDGE_BASE_URL` (and matching `*_MODEL` vars) independently. See [.dev.vars.example](.dev.vars.example).
 - **Fast local reranker (~500 ms recall):** Run `bge-reranker-v2-m3` with `llama-server --reranking` and set `JUDGE_BACKEND=reranker`, `JUDGE_BASE_URL=http://127.0.0.1:8081/v1`, `JUDGE_MODEL=bge-reranker-v2-m3`. (Or use `JUDGE_BACKEND=llm`, or `off` for pure hybrid cosine + BM25.)
-- **Private Tailscale access (`tailscale serve`):** To reach local Frank over HTTPS from your phone or other Tailscale devices (with full local OAuth 2.1), set `DEV_ALLOWED_HOSTS`, `MCP_ALLOWED_HOSTNAMES`, and `PUBLIC_URL` in `.dev.vars` to your `.ts.net` hostname and run `tailscale serve --bg http://127.0.0.1:8787`.
-- **Standard Wrangler dev (against Cloudflare config):** Run `npm run dev` with `DEV_OWNER_EMAIL` in `.dev.vars`. `DEV_OWNER_EMAIL` and `LOCAL_MCP_NO_AUTH` only apply to `localhost`/`127.0.0.1` (and hosts in `DEV_ALLOWED_HOSTS`) and are ignored when `PUBLIC_URL` names a public domain.
+- **Private Tailscale access (`tailscale serve`):** To reach local Frank over HTTPS from your phone or other Tailscale devices (with full local OAuth 2.1), set `ALLOW_DEV_AUTH=1`, `DEV_ALLOWED_HOSTS`, `MCP_ALLOWED_HOSTNAMES`, and `PUBLIC_URL` in `.dev.vars` to your `.ts.net` hostname and run `tailscale serve --bg http://127.0.0.1:8787`.
+- **Standard Wrangler dev (against Cloudflare config):** Run `npm run dev` with `DEV_OWNER_EMAIL` in `.dev.vars`. Dev auth is disabled whenever Cloudflare Access is configured, `DEV_ALLOWED_HOSTS` and `LOCAL_MCP_NO_AUTH` additionally require `ALLOW_DEV_AUTH=1`, and all dev auth is ignored when `PUBLIC_URL` names a public domain.
 
 </details>
 

@@ -1,7 +1,7 @@
 // Retention configuration and versioned full-vault backup format/validation.
 import { isSessionProvenance, MEMORY_STATUSES, MEMORY_TYPES } from "./core";
 import { normalizeArea } from "./areas";
-import { normalizeSkillSlug, SKILL_STATUSES } from "./skills";
+import { isHttpUrl, normalizeSkillSlug, SKILL_STATUSES } from "./skills";
 
 /** How long history is kept before the daily cleanup removes it. 0 = keep forever. */
 export const RETENTION_KEYS = ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"] as const;
@@ -129,7 +129,8 @@ export function parseBackup(x: unknown): { backup: Backup } | { error: string } 
     (o.skills === undefined ? null : list("skills", (s) => id(s.id) && str(s.slug) && normalizeSkillSlug(s.slug) === s.slug &&
       str(s.name) && s.name.trim() && str(s.description) && s.description.trim() && str(s.content) && s.content.trim() &&
       (SKILL_STATUSES as readonly string[]).includes(s.status) && optFlag(s.enabled) &&
-      str(s.created_at) && str(s.updated_at) && [s.source_url, s.source, s.reason].every(opt)));
+      str(s.created_at) && str(s.updated_at) && [s.source, s.reason].every(opt) &&
+      (s.source_url === null || s.source_url === undefined || (str(s.source_url) && isHttpUrl(s.source_url)))));
   if (problem) return { error: problem };
   if (!o.guide || !str(o.guide.content) || !o.guide.content.trim() || !Number.isInteger(o.guide.version) || !str(o.guide.updated_at)) return { error: "guide is malformed" };
   if (!o.settings || typeof o.settings !== "object" || Array.isArray(o.settings) || !Object.values(o.settings).every(str)) return { error: "settings must map names to strings" };

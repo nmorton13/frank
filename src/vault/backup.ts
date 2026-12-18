@@ -34,6 +34,8 @@ export const RESTORE_KEPT_TABLES = [
   "operating_guide",
   "settings",
   "revoked_grants",
+  "revoked_clients",
+  "consumed_consents",
   "grant_policies",
 ] as const;
 
