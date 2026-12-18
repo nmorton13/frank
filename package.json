@@ -15,17 +15,17 @@
   "author": "Nathan Morton",
   "license": "MIT",
   "dependencies": {
-    "@cloudflare/workers-oauth-provider": "^1.4.0",
-    "@modelcontextprotocol/server": "2.4.0",
-    "agents": "^0.34.1",
-    "jose": "6.2.18",
+    "@cloudflare/workers-oauth-provider": "^1.4.2",
+    "@modelcontextprotocol/server": "2.5.0",
+    "agents": "^0.36.0",
+    "jose": "6.3.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261013.1",
+    "@cloudflare/workers-types": "^5.20261210.1",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2",
-    "wrangler": "^4.151.3"
+    "wrangler": "^4.173.1"
   },
   "private": true,
   "type": "module"
