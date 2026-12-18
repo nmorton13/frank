@@ -1,24 +1,14 @@
-# Frank (File Repository for Archival Network Knowledge)
+# Frank
 
-One self-hosted, long-term memory and skills vault for all your AI agents. Claude, ChatGPT, Cursor, Codex, Antigravity, and anything else that speaks MCP connect to the same vault — so what one agent learns about you and your projects, and the reusable skills you curate, every other agent can use.
+**Shared memory and skills for all your AI agents.**
 
-You own it: run it **in your own Cloudflare account** behind Cloudflare Access, or **100% locally** with SQLite vector search and local models (Ollama, LM Studio, `llama-server`, or any OpenAI-compatible server) — with the same web dashboard to review, edit, export, back up, or delete everything.
+Connect any MCP-compatible agent—cloud or local—to the same vault, so what one agent learns about you and your projects, and the reusable skills you curate, every other agent can use.
 
-- **For agents:** 14 MCP tools (`recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `forget`, `get_skill`, `propose_skill`, …), MCP resources (`memory://guide`, `memory://areas`), Skills over MCP (`skill://<slug>/SKILL.md` with SHA-256 digests, `skills/list`, `skills/get`), MCP Prompts for enabled skills, and an Operating Guide you control.
-- **Shared skills across agents:** curate `SKILL.md` playbooks once (paste, import/re-fetch from GitHub or HTTPS, or review agent-proposed skills via `propose_skill`). Enabled skills surface at the top of `get_operating_guide`, load on demand via `get_skill`, publish over **Skills over MCP** (SEP-2640), and register as MCP Prompts for slash-command pickers.
-- **For you:** an approval queue (or auto mode), undoable imports, near-duplicate and conflict detection, secret rejection, full backup/restore (portable between Cloudflare and local), **Private areas** (default-deny for OAuth apps, e.g. `health`), and revocable per-app OAuth 2.1 connections with custom names, access levels (`default` / `propose_only` / `read_only`), and area/skill scoping.
-- **Automatic organization:** hybrid semantic + keyword search judged by Workers AI (Clef) or a local reranker/LLM, with background area labeling, living area summaries, cross-area entity tags, and safe repeat merging.
-- **Cost:** personal cloud use fits within Cloudflare's free tiers (Workers, SQLite Durable Objects, Vectorize, Workers AI, KV, and Access for up to 50 users), or run it completely free and offline on your own machine.
+Run it **in your own Cloudflare account** (fits in the free tier) or **100% locally** on your machine with Ollama, LM Studio, or `llama-server`. Same web dashboard either way.
 
-Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), built as a self-hosted vault you fully own and can run on Cloudflare or locally. For deep internals (models, recall scoring, local backends, skills, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Architecture](ARCHITECTURE.md)
 
-## Agent prompt
-
-```text
-Help me install and configure Frank from https://github.com/nmorton13/frank.
-Walk me through choosing between local and Cloudflare deployment,
-configure my AI clients, and verify that memory works across them.
-```
+---
 
 ![Frank dashboard — Inbox showing pending memory and skill approvals](assets/dashboard-inbox.png)
 
@@ -31,13 +21,105 @@ configure my AI clients, and verify that memory works across them.
 
 </details>
 
-## Setup
+---
 
-Choose either **Cloudflare** (accessible from anywhere, including web apps like ChatGPT and claude.ai) or **[100% local mode](#option-b-100-local-mode-no-cloudflare-account)** (offline on your own machine, or private across your devices via Tailscale Serve).
+## Why Frank?
+
+Every AI app keeps its own siloed memory. Your coding agent knows your repos, your chat app knows your writing style, and your local agent knows your daily workflows—none of them share notes.
+
+Frank sits in the middle as a single MCP server you own:
+
+- **Shared memory across every agent:** Recall and save durable facts, preferences, decisions, and project state from any MCP-compatible client.
+- **One home for your skills:** Curate `SKILL.md` playbooks once and share them across every agent via **Skills over MCP** (`skill://`), MCP Prompts, and `get_skill`.
+- **Private areas & per-app permissions:** Mark sensitive areas (like `health`) as **Private** so they stay invisible to cloud apps and only open up to the specific agents you choose.
+- **Automatic organization:** Hybrid semantic + keyword search with relevance judging, automatic area grouping, living area summaries, cross-area entity tags, and safe repeat merging.
+- **Full ownership:** Review queue (or auto mode), undoable imports, secret rejection, and portable JSON backups you can move between Cloudflare and local mode anytime.
+
+---
+
+## How It Works
+
+```text
+                Your AI Agents (Cloud & Local)
+                           │
+                   MCP (OAuth 2.1)
+                           ▼
+             ┌───────────────────────────┐
+             │           Frank           │
+             │  • Memories & Areas       │
+             │  • Skills (SKILL.md)      │
+             │  • Per-App Permissions    │
+             │  • Web Dashboard          │
+             └─────────────┬─────────────┘
+                           │
+        ┌──────────────────┴──────────────────┐
+        ▼                                     ▼
+  Cloudflare Mode                        Local Mode
+  Workers + Durable Object               SQLite vectors + Ollama /
+  Vectorize + Workers AI                 LM Studio / llama-server
+```
+
+- **Cloudflare mode** is best if you use web or mobile AI apps alongside local tools. Personal use fits within Cloudflare's free tiers (Workers, Durable Objects, Vectorize, Workers AI, KV, and Access).
+- **100% local mode** needs no Cloudflare account. It runs offline on your machine (or privately across your devices over Tailscale Serve) using any OpenAI-compatible local model server.
+
+---
+
+## Privacy & Permissions
+
+Frank is built around **your vault, your rules**:
+
+- **Zero shared passwords:** The dashboard sits behind Cloudflare Access (or `DEV_OWNER_EMAIL` on localhost). Each connected agent gets its own OAuth 2.1 + PKCE grant that you can rename or revoke in one click.
+- **Private areas (default-deny):** Mark any area (such as `health`) as **Private** in the **Areas** tab. Private areas are hidden from *all* connected apps by default—including new apps you connect later—and never receive background auto-labeled memories. Enable a private area only for the specific app(s) you trust under **Settings → Connected apps → Permissions**.
+- **Per-app access levels:** Set each app on approval (or anytime later) to:
+  - **Default** — follows your vault's `review` or `auto` approval mode.
+  - **Propose only** — every `remember` call lands in your **Inbox** for review (even in `auto` mode), and direct-mutation tools (`forget`, `bulk_remember`, area edits) are disabled.
+  - **Read only** — can recall memories and load skills, cannot write or propose anything.
+- **Write guardrails:** Secret-looking content is rejected automatically, a write-time quality check turns away disposable work logs, and every change is logged in the Activity tab.
+
+---
+
+## Skills
+
+Manage reusable `SKILL.md` playbooks in the **Skills** tab—paste markdown directly, import and one-click re-fetch from GitHub/HTTPS URLs, or review skills proposed by agents in your Inbox (skills never auto-activate).
+
+Frank exposes enabled skills through three layers simultaneously so every client can find them:
+
+1. **Skills over MCP (SEP-2640):** Advertises `io.modelcontextprotocol/skills` with `skill://<slug>/SKILL.md` resources, SHA-256 digests, `skills/list`, and `skills/get` for native auto-discovery.
+2. **MCP Prompts:** Registers each enabled skill as a slash-command prompt for clients with prompt pickers.
+3. **Operating Guide & `get_skill`:** Lists enabled skills at the top of `get_operating_guide` and loads full instructions on demand via `get_skill(slug)`.
+
+You can also hide specific skills per connected app under **Settings → Connected apps → Permissions**.
+
+---
+
+## Quick Start
+
+### Easiest way: let your coding agent set it up
+
+Paste this prompt into your favorite coding agent:
+
+```text
+Help me install and configure Frank from https://github.com/nmorton13/frank.
+Walk me through choosing between local and Cloudflare deployment,
+configure my AI clients, and verify that memory works across them.
+```
+
+Or follow one of the two setup paths below.
+
+| | Cloudflare Mode | 100% Local Mode |
+|---|---|---|
+| **Best for** | Cloud + local agents (web/mobile apps + coding tools) | Offline / local-only (or private Tailscale devices) |
+| **Account needed** | Free Cloudflare account + domain on Cloudflare | None |
+| **Models & vectors** | Workers AI + Vectorize | Ollama / LM Studio / `llama-server` + SQLite |
+| **Auth** | Cloudflare Access + OAuth 2.1 | Local OAuth 2.1 (or `LOCAL_MCP_NO_AUTH=1` on localhost) |
+
+---
 
 ### Option A: Cloudflare (recommended for cloud + local agents)
 
-Requires Node.js, a Cloudflare account (free tier is enough for personal use), and a domain on Cloudflare for Cloudflare Access sign-in. Clone the repo and deploy it to your own Cloudflare account:
+**Prerequisites:** Node.js, a Cloudflare account, and a domain on Cloudflare.
+
+#### 1. Clone, create resources, and deploy
 
 ```bash
 git clone https://github.com/nmorton13/frank.git
@@ -45,7 +127,7 @@ cd frank
 npm install
 npx wrangler login
 
-# Create the Vectorize index (matches index_name in wrangler.jsonc; edit wrangler.jsonc if you pick a different name)
+# Create the Vectorize index (matches index_name in wrangler.jsonc)
 npx wrangler vectorize create frank-memory-index --dimensions=768 --metric=cosine
 
 # Create the OAuth KV namespace and paste its printed id into wrangler.jsonc
@@ -55,28 +137,16 @@ npx wrangler kv namespace create OAUTH_KV
 npx wrangler deploy --domain memory.example.com
 ```
 
-### 1. Sign-in (Cloudflare Access)
+#### 2. Set up sign-in (Cloudflare Access)
 
-The UI (`/`), JSON API (`/api/*`), and OAuth approval page sit behind Cloudflare Access (Google, GitHub, or emailed code). The Worker verifies the Access JWT itself and refuses unauthenticated requests.
+The dashboard (`/`), JSON API (`/api/*`), and OAuth approval page sit behind Cloudflare Access. The Worker verifies the Access JWT itself and refuses unauthenticated requests.
 
-1. Zero Trust → Access → Applications → **Add** → **Self-hosted**. Name it `frank-memory`, set the domain to your custom domain with no path, and add an **Allow** policy for your email.
-2. Add a second self-hosted application with a **Bypass** → Everyone policy for the agent/public paths (add one public hostname per path on the same app): `mcp`, `token`, `register`, `.well-known`, `health`, and `connect`. (`/mcp` stays protected by OAuth in the Worker; the others hold no vault content.)
-3. Copy the first app's **Application Audience (AUD) tag** and your team domain (`https://<team>.cloudflareaccess.com`) for the secrets below.
-4. *(Optional, for scripts)* Zero Trust → Access → **Service credentials** → create a service token, add a **Service Auth** policy for it on the first app, and keep its Client ID for `ACCESS_SERVICE_TOKENS`.
+1. In Cloudflare Zero Trust → **Access → Applications → Add → Self-hosted**, name it `frank-memory`, set your custom domain with no path, and add an **Allow** policy for your email.
+2. Add a second self-hosted application with a **Bypass → Everyone** policy for the agent/public paths (add one public hostname per path on the same app): `mcp`, `token`, `register`, `.well-known`, `health`, and `connect`. (`/mcp` stays protected by OAuth in the Worker; the others hold no vault content.)
+3. Copy the first app's **Application Audience (AUD) tag** and your team domain (`https://<team>.cloudflareaccess.com`).
+4. *(Optional, for scripts)* Under **Access → Service credentials**, create a service token, add a **Service Auth** policy on the first app, and save its Client ID for `ACCESS_SERVICE_TOKENS`.
 
-### 2. Worker secrets
-
-Per-deployment settings are stored as **Worker secrets** (`npx wrangler secret put <NAME>`), so nothing personal is committed:
-
-| Secret | Required | Description |
-|---|---|---|
-| `PUBLIC_URL` | Recommended | Canonical origin, e.g. `https://memory.example.com`. OAuth issuer, MCP resource id, and the only host `/mcp` accepts. |
-| `ACCESS_TEAM_DOMAIN` | Required | Your Cloudflare Access team domain, e.g. `https://<team>.cloudflareaccess.com`. |
-| `ACCESS_AUD` | Required | Application Audience (AUD) tag from your first Access application above. |
-| `ACCESS_ALLOWED_EMAILS` | Required | Your email address (or comma-separated emails) allowed to open the dashboard and approve apps. |
-| `OWNER_NAME` | Optional | Your name shown to agents and on the approval page (defaults to `"the vault owner"`). |
-| `ACCESS_SERVICE_TOKENS` | Optional | Comma-separated Access service token Client IDs allowed on `/api/*` for scripts (`backup.sh`, `fm.mjs`, `doctor.sh`). Cannot approve apps or open the dashboard. |
-| `MCP_ALLOWED_HOSTNAMES` | Optional | Extra hostnames for `/mcp` (comma list). |
+#### 3. Set Worker secrets
 
 ```bash
 npx wrangler secret put PUBLIC_URL
@@ -87,9 +157,22 @@ npx wrangler secret put ACCESS_ALLOWED_EMAILS
 npx wrangler secret put OWNER_NAME
 ```
 
-### 3. Verify your deployment
+<details>
+<summary>All Worker secrets reference</summary>
 
-Run `scripts/doctor.sh` against your custom domain to verify `/health`, `/connect`, OAuth discovery, Access protection on `/`, and OAuth enforcement on `/mcp`:
+| Secret | Required | Description |
+|---|---|---|
+| `PUBLIC_URL` | Recommended | Canonical origin, e.g. `https://memory.example.com`. OAuth issuer, MCP resource ID, and the only host `/mcp` accepts. |
+| `ACCESS_TEAM_DOMAIN` | Required | Your Cloudflare Access team domain, e.g. `https://<team>.cloudflareaccess.com`. |
+| `ACCESS_AUD` | Required | Application Audience (AUD) tag from your first Access application. |
+| `ACCESS_ALLOWED_EMAILS` | Required | Email address (or comma-separated list) allowed to open the dashboard and approve apps. |
+| `OWNER_NAME` | Optional | Your name shown to agents and on the approval page (defaults to `"the vault owner"`). |
+| `ACCESS_SERVICE_TOKENS` | Optional | Comma-separated Access service token Client IDs allowed on `/api/*` for scripts (`backup.sh`, `fm.mjs`, `doctor.sh`). Cannot approve apps or open the dashboard. |
+| `MCP_ALLOWED_HOSTNAMES` | Optional | Extra hostnames for `/mcp` (comma-separated). |
+
+</details>
+
+#### 4. Verify your deployment
 
 ```bash
 FM_URL=https://memory.example.com scripts/doctor.sh
@@ -97,9 +180,11 @@ FM_URL=https://memory.example.com scripts/doctor.sh
 
 `wrangler.jsonc` disables `workers.dev` and preview URLs by default so all traffic goes through your Access-protected custom domain.
 
-### Option B: 100% local mode (no Cloudflare account)
+---
 
-Requires Node.js and a local OpenAI-compatible model server (Ollama, LM Studio, `llama-server`, vLLM, etc.). Uses SQLite cosine vector search instead of Vectorize, persists state locally under `.wrangler/state-local`, and leaves production `wrangler.jsonc` untouched.
+### Option B: 100% Local Mode (no Cloudflare account)
+
+**Prerequisites:** Node.js and any OpenAI-compatible local model server (Ollama, LM Studio, `llama-server`, vLLM).
 
 ```bash
 git clone https://github.com/nmorton13/frank.git
@@ -107,12 +192,12 @@ cd frank
 npm install
 cp .dev.vars.example .dev.vars
 
-# Example with Ollama (any OpenAI-compatible server works)
+# Example with Ollama
 ollama pull qwen3-embedding:0.6b
 ollama pull qwen3:8b
 ```
 
-Edit `.dev.vars` to set your local email and model endpoint:
+Edit `.dev.vars` to point at your local server:
 
 ```env
 DEV_OWNER_EMAIL=you@example.com
@@ -122,36 +207,46 @@ EMBED_MODEL=qwen3-embedding:0.6b
 CHAT_MODEL=qwen3:8b
 # Optional: disable thinking tokens on reasoning models for short classification calls
 AI_REASONING_EFFORT=none
-# Optional: allow localhost MCP clients to connect without OAuth (omit to use local OAuth 2.1)
+# Optional: allow localhost MCP clients without OAuth (omit to use local OAuth 2.1)
 LOCAL_MCP_NO_AUTH=1
 ```
 
-Start local Frank on `http://localhost:8787`:
+Start Frank on `http://localhost:8787`:
 
 ```bash
 npm run dev:local
-# Or store the SQLite/KV state outside the repo (recommended for daily use):
+
+# Recommended for daily use: store SQLite/KV state outside the repo
 FRANK_STATE_DIR="$HOME/.frank/state" npm run dev:local
 ```
 
-- **Mix & match servers:** Override `EMBED_BASE_URL`, `CHAT_BASE_URL`, `QUALITY_BASE_URL`, `MERGE_BASE_URL`, or `JUDGE_BASE_URL` (and matching `*_MODEL` vars) independently if you run different models on different ports. See [.dev.vars.example](.dev.vars.example).
-- **Fast local reranker (~500 ms recall):** Run a small cross-encoder like `bge-reranker-v2-m3` with `llama-server --reranking` and set `JUDGE_BACKEND=reranker`, `JUDGE_BASE_URL=http://127.0.0.1:8081/v1`, `JUDGE_MODEL=bge-reranker-v2-m3`. (Or use `JUDGE_BACKEND=llm` for chat-model judging, or `off` for pure hybrid cosine + BM25.)
-- **Private Tailscale access (`tailscale serve`):** To reach local Frank over HTTPS from your phone or other Tailscale devices (including full local OAuth 2.1), set `DEV_ALLOWED_HOSTS`, `MCP_ALLOWED_HOSTNAMES`, and `PUBLIC_URL` in `.dev.vars` to your `.ts.net` hostname and run `tailscale serve --bg http://127.0.0.1:8787`.
-- **Standard Wrangler dev (against Cloudflare config):** Run `npm run dev` with `DEV_OWNER_EMAIL` in `.dev.vars`. `DEV_OWNER_EMAIL` and `LOCAL_MCP_NO_AUTH` only apply to `localhost`/`127.0.0.1` (and any hostname explicitly listed in `DEV_ALLOWED_HOSTS`) and are ignored when `PUBLIC_URL` names a public domain.
+<details>
+<summary>Advanced local options (per-role endpoints, fast local reranker, Tailscale Serve)</summary>
 
-## Installing & connecting your agents
+- **Mix & match servers:** Override `EMBED_BASE_URL`, `CHAT_BASE_URL`, `QUALITY_BASE_URL`, `MERGE_BASE_URL`, or `JUDGE_BASE_URL` (and matching `*_MODEL` vars) independently. See [.dev.vars.example](.dev.vars.example).
+- **Fast local reranker (~500 ms recall):** Run `bge-reranker-v2-m3` with `llama-server --reranking` and set `JUDGE_BACKEND=reranker`, `JUDGE_BASE_URL=http://127.0.0.1:8081/v1`, `JUDGE_MODEL=bge-reranker-v2-m3`. (Or use `JUDGE_BACKEND=llm`, or `off` for pure hybrid cosine + BM25.)
+- **Private Tailscale access (`tailscale serve`):** To reach local Frank over HTTPS from your phone or other Tailscale devices (with full local OAuth 2.1), set `DEV_ALLOWED_HOSTS`, `MCP_ALLOWED_HOSTNAMES`, and `PUBLIC_URL` in `.dev.vars` to your `.ts.net` hostname and run `tailscale serve --bg http://127.0.0.1:8787`.
+- **Standard Wrangler dev (against Cloudflare config):** Run `npm run dev` with `DEV_OWNER_EMAIL` in `.dev.vars`. `DEV_OWNER_EMAIL` and `LOCAL_MCP_NO_AUTH` only apply to `localhost`/`127.0.0.1` (and hosts in `DEV_ALLOWED_HOSTS`) and are ignored when `PUBLIC_URL` names a public domain.
 
-**Easiest way:** ask your favorite agent to help you install and connect Frank—just hand it `https://memory.example.com/connect` and tell it to follow the instructions there. It's a plain-markdown setup guide covering MCP installation (Claude, ChatGPT, Codex, Cursor, and other clients), standing instructions for memory and skills, and importing that app's saved memories. It holds no vault content, and connecting still requires your OAuth approval.
+</details>
 
-- **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP; for stdio-only clients, use `npx mcp-remote https://memory.example.com/mcp`)
-- **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Leave OAuth client ID/secret blank—clients register themselves. Every connected app can be revoked individually under **Connected apps** in the dashboard.
+---
 
-### Seeding
+## Connecting Your Agents
 
-The easiest way to seed your vault is to ask your favorite connected agent to help—it can pull your existing saved memories or notes and import them for you with `bulk_remember` (with your OK first). You can also paste memories into the dashboard's **Import & Backup** tab, or import from a script with an Access service token:
+Hand any agent your `/connect` URL (`https://memory.example.com/connect`) and tell it to follow the instructions there. It's a public markdown setup guide covering MCP installation, standing instructions, and importing that app's saved memories—with no vault content exposed.
+
+- **MCP endpoint:** `https://memory.example.com/mcp` (Streamable HTTP; for stdio-only clients, use `npx mcp-remote https://memory.example.com/mcp`)
+- **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; leave client ID/secret blank).
+
+<details>
+<summary>Seeding your vault (via agent, dashboard paste, or CLI script)</summary>
+
+The easiest way to seed Frank is to ask a connected agent to import its saved memories with `bulk_remember` (with your OK first), or paste markdown/plain text into the dashboard's **Import & Backup** tab.
+
+You can also import a local file with an Access service token (requires `python3`):
 
 ```bash
-# Imports a local file (e.g. memories.md) using an Access service token (requires python3)
 PAYLOAD=$(python3 -c '
 import json, sys
 print(json.dumps({"text": open(sys.argv[1]).read(), "source": "chatgpt-export"}))
@@ -163,17 +258,19 @@ printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' \
     -H @- -H 'content-type: application/json' --data "$PAYLOAD"
 ```
 
-Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) or `items` (strings or `{content, type?, source?, source_date?}`).
+Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) or `items` (`{content, type?, source?, source_date?}`).
 
-## Day-to-day basics
+</details>
 
-- **Approval mode:** `review` (default) queues agent writes as `proposed` in your **Inbox**; `auto` stores writes as `active` immediately (`propose_memory` and `propose_skill` still queue for review). Secret-looking content is rejected in both modes.
-- **Private areas & per-app permissions:** mark any area (such as `health`) as **Private** in the **Areas** tab to hide it by default from all OAuth apps and opt it out of background auto-labeling. On `/authorize` or under **Settings → Connected apps → Permissions**, you can give each app a custom display name, set its access level (`default`, `propose_only`, or `read_only`), grant specific private areas, or hide shared areas and skills.
-- **Skills:** manage reusable `SKILL.md` workflows in the **Skills** tab (paste directly or import/re-fetch from a GitHub or HTTPS URL). Enabled skills appear at the top of `get_operating_guide`, load on demand via `get_skill(slug)`, publish via **Skills over MCP** (`skill://<slug>/SKILL.md` with SHA-256 digests, `skills/list`, `skills/get`), and expose slash-command MCP Prompts. Agent-proposed skills (`propose_skill`) always wait in your **Inbox** for approval, even in `auto` mode.
-- **Backup & restore:** **Download backup** (`GET /api/backup`, or `?embeddings=0` for a smaller file) saves the complete vault as one JSON file, stamped with the active embedding model. **Restore from file** (`POST /api/restore`, `?replace=1` to overwrite a non-empty vault) restores everything in one transaction and rebuilds the search index (Vectorize or SQLite) in the background—automatically re-embedding if you move a backup between Cloudflare and a local model (reconnect OAuth apps afterward since grants live in KV).
-- **Local off-Cloudflare backups:** run `scripts/backup.sh` with an Access service token (`FM_URL=… CF_ACCESS_CLIENT_ID=… CF_ACCESS_CLIENT_SECRET=… scripts/backup.sh ~/backups`, optional `FM_INCLUDE_EMBEDDINGS=0`), and pair it with `scripts/prune-backups.sh ~/backups 30` in a local cron or `launchd` job.
+---
 
-## Scripts
+## Backups & Scripts
+
+- **One-click backup & restore:** Download a complete JSON backup (`GET /api/backup`, or `?embeddings=0` for a smaller file) from the **Import & Backup** tab. Restoring (`POST /api/restore?replace=1`) works across Cloudflare and local mode and automatically re-embeds if your embedding model changed.
+- **Automated off-Cloudflare backups:** Pair `scripts/backup.sh` (using an Access service token) with `scripts/prune-backups.sh ~/backups 30` in `cron` or `launchd`.
+
+<details>
+<summary>All npm scripts &amp; helper scripts</summary>
 
 Shell scripts (`backup.sh`, `prune-backups.sh`, `claude-session-hook.sh`) also use `python3` (and `curl` for `backup.sh`/`doctor.sh`).
 
@@ -185,6 +282,12 @@ Shell scripts (`backup.sh`, `prune-backups.sh`, `claude-session-hook.sh`) also u
 - `scripts/prune-backups.sh` — delete `frank-memory-backup-*.json{,.gz,.enc}` files past a retention window (default 30 days, minimum 1)
 - `scripts/doctor.sh` — run local config/typecheck checks and, when `FM_URL` is set, live deployment diagnostics
 
-## License
+</details>
 
-[MIT](LICENSE)
+---
+
+## Architecture & Credits
+
+For deep internals—models, recall scoring, Clef judging, local backends, areas, thresholds, background jobs, and the full HTTP API—see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup). Licensed under [MIT](LICENSE).
