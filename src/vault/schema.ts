@@ -292,4 +292,18 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_active_slug ON skills(slug) WHERE status = 'active'`);
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_skills_status ON skills(status, updated_at)`);
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_skills_slug ON skills(slug, status)`);
+  // v19: private areas (default-deny for OAuth apps) and per-grant OAuth policies.
+  const areaCols19 = sql.exec(`PRAGMA table_info(areas)`).toArray().map((r) => r.name);
+  if (!areaCols19.includes("private")) {
+    sql.exec(`ALTER TABLE areas ADD COLUMN private INTEGER NOT NULL DEFAULT 0`);
+  }
+  sql.exec(`CREATE TABLE IF NOT EXISTS grant_policies (
+    grant_id TEXT PRIMARY KEY,
+    display_name TEXT,
+    write_mode TEXT NOT NULL DEFAULT 'default' CHECK (write_mode IN ('default','propose_only','read_only')),
+    allowed_private_areas TEXT NOT NULL DEFAULT '[]',
+    denied_areas TEXT NOT NULL DEFAULT '[]',
+    denied_skills TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+  )`);
 }

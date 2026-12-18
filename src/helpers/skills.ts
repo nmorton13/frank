@@ -90,6 +90,23 @@ export function parseSkillMarkdown(raw: string, fallbackSlug?: string): ParsedSk
   return { slug, name, description, content: body };
 }
 
+/**
+ * Format a stored skill as canonical SKILL.md with YAML frontmatter (`name` = slug, YAML-safe `description`).
+ * Compatible with `@modelcontextprotocol/server/ext/skills` (`skillEntry`), which requires frontmatter `name`
+ * to match the skill's path segment.
+ */
+export function formatSkillMarkdown(skill: { slug: string; name?: string; description: string; content: string }): string {
+  const desc = skill.description.replace(/\r?\n/g, " ").trim();
+  const titleLine = skill.name && skill.name !== skill.slug ? `title: ${JSON.stringify(skill.name)}\n` : "";
+  return `---\nname: ${skill.slug}\n${titleLine}description: ${JSON.stringify(desc)}\n---\n\n${skill.content.trim()}\n`;
+}
+
+/** Extract `<slug>` from a `skill://<slug>/SKILL.md` URI, or null if it does not match. */
+export function parseSkillResourceUri(uri: string): string | null {
+  const m = uri.match(/^skill:\/\/([a-z0-9][a-z0-9-]*)\/SKILL\.md$/);
+  return m ? m[1] : null;
+}
+
 const PRIVATE_HOST_RE = /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[::1\]|::1|172\.(1[6-9]|2\d|3[01])\.)/i;
 
 /** Return true if raw is a syntactically valid http:// or https:// URL. */

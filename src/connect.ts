@@ -50,10 +50,12 @@ Use frank-memory (MCP server at ${mcp}) as my durable shared memory and skills v
 
 ## 3. Start using the vault
 
-Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`log_session\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`report_outcome\`, \`set_memory_area\`, \`refresh_area_summary\`, \`forget\`, \`get_skill\`, \`propose_skill\`):
+Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`log_session\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`report_outcome\`, \`set_memory_area\`, \`refresh_area_summary\`, \`forget\`, \`get_skill\`, \`propose_skill\` — or a smaller subset if {owner} chose \`propose-only\` or \`read-only\` access):
 
 1. Call \`get_operating_guide\` and follow it. It is the vault's approved standing guidance.
-2. Run the **first-session import** (section 4).
+2. Run the **first-session import** (section 4) if \`bulk_remember\` is available.
+
+Enabled skills are also served via **Skills over MCP** (\`skill://<slug>/SKILL.md\`, \`skills/list\`, \`skills/get\`) and as MCP Prompts for clients with slash-command pickers.
 
 If the tools never appear or the approval fails, tell {owner} plainly. Don't claim you're connected.
 

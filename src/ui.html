@@ -131,7 +131,7 @@
       <div id="recallmeta" style="margin-top:.5rem"></div>
       <details style="margin:.6rem 0"><summary>Add a memory</summary>
         <div class="row" style="margin-top:.4rem"><textarea id="newc" rows="2" placeholder="One standalone fact…"></textarea>
-        <select id="newt"></select><button class="p" onclick="addOne()">Add (active)</button></div></details>
+        <select id="newt"></select><select id="newa" title="Assign an area immediately (use for Private areas like health)"><option value="">auto area</option><option value="general">general</option></select><button class="p" onclick="addOne()">Add (active)</button></div></details>
       <div id="list"></div>
       <div id="pager" class="row" style="margin-top:.8rem;justify-content:space-between"></div>
     </section>
@@ -141,7 +141,12 @@
   <div id="tab-areas" class="tab-panel">
     <section>
       <h2>Areas</h2>
-      <p class="meta" style="margin-top:0">Each memory can belong to an area: a project or part of your life. Areas are created and filled automatically; large areas also maintain a living summary used by agent recall. Click a memory's area chip to change it; your choice is never changed automatically.</p>
+      <p class="meta" style="margin-top:0">Each memory can belong to an area: a project or part of your life. Areas are created and filled automatically; large areas also maintain a living summary used by agent recall. Click a memory's area chip to change it; your choice is never changed automatically. <b>Private</b> areas stay hidden from all connected apps unless explicitly allowed under Settings → Connected apps.</p>
+      <div class="row" style="margin-bottom:.75rem">
+        <input id="new_area_name" placeholder="New area name (e.g. health)…" style="flex:1;min-width:180px">
+        <label class="row meta"><input type="checkbox" id="new_area_private"> Private (hidden from apps by default)</label>
+        <button class="p sm" onclick="createAreaUi()">Create area</button>
+      </div>
       <div id="areas" class="muted">Loading…</div>
       <div id="removed" class="meta" style="margin-top:.4rem"></div>
       <h2 style="margin-top:1rem">Recent automatic labeling</h2><div id="runs" class="muted"></div>
@@ -381,7 +386,9 @@ function memHtml(m, mode) {
     (m.evergreen ? '<span class="pill area">evergreen</span>' : '') +
     (flagged ? '<span class="pill st-rejected">flagged</span>' : '') +
     (isStale(m) ? '<span class="pill st-stale">stale</span>' : '') +
-    '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." data-action="pick-area">' + esc(m.area || "general") + '</span>' +
+    (m.area && privateAreaSet.has(m.area)
+      ? '<span class="pill st-proposed" style="cursor:pointer" title="Private area: ' + esc(m.area) + ' (' + by + '; hidden from apps unless allowed). Click to change." data-action="pick-area">🔒 ' + esc(m.area) + '</span>'
+      : '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." data-action="pick-area">' + esc(m.area || "general") + '</span>') +
     (Array.isArray(m.tags) && m.tags.length ? m.tags.map((t) => '<span class="pill" style="cursor:pointer;opacity:.85" title="Filter by tag #' + esc(t) + '" data-action="filter-tag" data-tag="' + esc(t) + '">#' + esc(t) + '</span>').join('') : '') +
     '<span class="c" style="flex:1">' + esc(m.content) + '</span></div>' +
     (flagged && m.flagged_reason ? '<div class="sim"><b>Flagged by agent:</b> ' + esc(m.flagged_reason) + '</div>' : '') +
@@ -572,11 +579,72 @@ function renderAudit() {
     '</tbody></table>' : '<span class="muted">No matching activity.</span>';
 }
 
+let connectedAppsCache = {};
 async function loadApps() {
-  const a = await call("/oauth/grants");
-  $("apps").innerHTML = a.length ? a.map((g) => '<div class="row mem"><span style="flex:1"><b>' + esc(g.client_name) + '</b> <span class="meta">· ' + esc(safeHost(g.redirect_uri)) +
-    ' · connected ' + fmt(g.created_at) + (g.scope && g.scope.length ? ' · ' + esc(g.scope.join(" ")) : '') + ' · ' + esc(g.client_id) + '</span></span>' +
-    '<button class="d sm" data-action="revoke-app" data-arg="' + esc(g.grant_id) + '">Revoke</button></div>').join("") : "No connected apps.";
+  const [apps, areasRes, skillsRes] = await Promise.all([
+    call("/oauth/grants"),
+    allAreas.length ? Promise.resolve({ areas: allAreas }) : call("/areas"),
+    call("/skills?status=active&enabled=1"),
+  ]);
+  const areasList = areasRes.areas || [];
+  if (areasList.length) allAreas = areasList;
+  const skillsList = Array.isArray(skillsRes) ? skillsRes : [];
+  const privAreas = areasList.filter((a) => a.private);
+  const sharedAreas = areasList.filter((a) => !a.private);
+  connectedAppsCache = {};
+  const modeLabel = { default: "", propose_only: "propose-only", read_only: "read-only" };
+  $("apps").innerHTML = apps.length ? apps.map((g) => {
+    connectedAppsCache[g.grant_id] = g;
+    const title = g.display_name || g.client_name;
+    const orig = g.display_name && g.display_name !== g.client_name ? ' <span class="meta">(' + esc(g.client_name) + ')</span>' : '';
+    const badges = [
+      modeLabel[g.write_mode] ? '<span class="pill st-proposed">' + esc(modeLabel[g.write_mode]) + '</span>' : '',
+      ...(g.allowed_private_areas || []).map((a) => '<span class="pill area">private: ' + esc(a) + '</span>'),
+      (g.denied_areas || []).length ? '<span class="pill">hides ' + g.denied_areas.length + ' area' + (g.denied_areas.length === 1 ? '' : 's') + '</span>' : '',
+      (g.denied_skills || []).length ? '<span class="pill">hides ' + g.denied_skills.length + ' skill' + (g.denied_skills.length === 1 ? '' : 's') + '</span>' : '',
+    ].filter(Boolean).join(" ");
+    const privBoxes = privAreas.length
+      ? privAreas.map((a) => '<label class="row meta" style="gap:.3rem"><input type="checkbox" data-priv-area="' + esc(a.name) + '"' + ((g.allowed_private_areas || []).includes(a.name) ? ' checked' : '') + '> ' + esc(a.name) + '</label>').join("")
+      : '<span class="meta">No private areas yet (mark an area Private in the Areas tab).</span>';
+    const sharedBoxes = sharedAreas.length
+      ? sharedAreas.map((a) => '<label class="row meta" style="gap:.3rem"><input type="checkbox" data-deny-area="' + esc(a.name) + '"' + ((g.denied_areas || []).includes(a.name) ? ' checked' : '') + '> ' + esc(a.name) + '</label>').join("")
+      : '<span class="meta">None</span>';
+    const skillBoxes = skillsList.length
+      ? skillsList.map((s) => '<label class="row meta" style="gap:.3rem"><input type="checkbox" data-deny-skill="' + esc(s.slug) + '"' + ((g.denied_skills || []).includes(s.slug) ? ' checked' : '') + '> ' + esc(s.slug) + '</label>').join("")
+      : '<span class="meta">None</span>';
+    return '<div class="mem" data-grant-id="' + esc(g.grant_id) + '">' +
+      '<div class="row"><span style="flex:1"><b>' + esc(title) + '</b>' + orig + ' ' + badges +
+      '<div class="meta">' + esc(safeHost(g.redirect_uri)) + ' · connected ' + fmt(g.created_at) +
+      (g.scope && g.scope.length ? ' · ' + esc(g.scope.join(" ")) : '') + ' · ' + esc(g.client_id) + '</div></span>' +
+      '<button class="sm" data-action="toggle-app-perms">Permissions</button>' +
+      '<button class="d sm" data-action="revoke-app" data-arg="' + esc(g.grant_id) + '">Revoke</button></div>' +
+      '<div class="app-perms" style="display:none;margin-top:.65rem;padding-top:.65rem;border-top:1px solid var(--b)">' +
+        '<div class="row"><label class="meta" style="flex:1">Display name<br><input data-field="display_name" maxlength="80" value="' + esc(g.display_name || "") + '" placeholder="' + esc(g.client_name) + '" style="width:100%"></label>' +
+        '<label class="meta">Access level<br><select data-field="write_mode">' +
+          '<option value="default"' + (g.write_mode === "default" ? ' selected' : '') + '>Default (follows vault mode)</option>' +
+          '<option value="propose_only"' + (g.write_mode === "propose_only" ? ' selected' : '') + '>Propose only (Inbox review; no delete/bulk)</option>' +
+          '<option value="read_only"' + (g.write_mode === "read_only" ? ' selected' : '') + '>Read only (cannot write or propose)</option>' +
+        '</select></label></div>' +
+        '<div style="margin-top:.55rem"><div class="meta" style="margin-bottom:.25rem"><b>Private areas allowed</b> (default: hidden from all apps)</div><div class="row">' + privBoxes + '</div></div>' +
+        '<details style="margin-top:.5rem"><summary class="meta">Hide specific shared areas or skills</summary>' +
+          '<div style="margin-top:.4rem"><div class="meta">Hide shared areas:</div><div class="row" style="margin-top:.2rem">' + sharedBoxes + '</div></div>' +
+          '<div style="margin-top:.4rem"><div class="meta">Hide skills:</div><div class="row" style="margin-top:.2rem">' + skillBoxes + '</div></div>' +
+        '</details>' +
+        '<div class="row" style="margin-top:.6rem"><button class="p sm" data-action="save-app-perms">Save permissions</button></div>' +
+      '</div></div>';
+  }).join("") : "No connected apps.";
+}
+async function saveAppPerms(card) {
+  const grantId = card.dataset.grantId;
+  const display_name = card.querySelector('[data-field="display_name"]').value.trim() || null;
+  const write_mode = card.querySelector('[data-field="write_mode"]').value;
+  const allowed_private_areas = [...card.querySelectorAll('input[data-priv-area]:checked')].map((el) => el.dataset.privArea);
+  const denied_areas = [...card.querySelectorAll('input[data-deny-area]:checked')].map((el) => el.dataset.denyArea);
+  const denied_skills = [...card.querySelectorAll('input[data-deny-skill]:checked')].map((el) => el.dataset.denySkill);
+  const r = await call("/oauth/grants/" + encodeURIComponent(grantId) + "/policy", "PUT", {
+    display_name, write_mode, allowed_private_areas, denied_areas, denied_skills,
+  });
+  if (r.ok) { toast("Permissions saved"); loadApps(); }
 }
 async function revokeApp(id) { if (confirm("Revoke this app's access? It will need to sign in again.")) { await call("/oauth/grants/" + encodeURIComponent(id), "DELETE"); toast("Revoked"); loadApps(); } }
 
@@ -623,24 +691,49 @@ async function compareDefaultGuide() {
 }
 
 let areaNames = [];
+let allAreas = [];
+let privateAreaSet = new Set();
 async function loadAreas() {
   const r = await call("/areas");
-  areaNames = r.areas.map((a) => a.name);
+  allAreas = r.areas || [];
+  areaNames = allAreas.map((a) => a.name);
+  privateAreaSet = new Set(allAreas.filter((a) => a.private).map((a) => a.name));
   const f = $("farea"), cur = f.value;
   f.length = 2; areaNames.forEach((n) => f.add(new Option(n, n))); f.value = areaNames.includes(cur) || cur === "general" ? cur : "";
-  $("areas").innerHTML = r.areas.length ? r.areas.map((a) => '<div class="mem" data-area="' + esc(a.name) + '"><div class="row">' +
-    '<b>' + esc(a.name) + '</b><span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +
+  const na = $("newa");
+  if (na) {
+    const curNew = na.value;
+    na.length = 2;
+    allAreas.forEach((a) => na.add(new Option(a.private ? a.name + " (private)" : a.name, a.name)));
+    na.value = areaNames.includes(curNew) || curNew === "general" ? curNew : "";
+  }
+  $("areas").innerHTML = allAreas.length ? allAreas.map((a) => '<div class="mem" data-area="' + esc(a.name) + '"><div class="row">' +
+    '<b>' + esc(a.name) + '</b>' + (a.private ? '<span class="pill st-proposed">private</span>' : '') +
+    '<span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +
+    '<button class="sm" data-action="toggle-area-private" data-arg="' + (a.private ? "0" : "1") + '">' + (a.private ? "Make shared" : "Make private") + '</button>' +
     (a.memories >= 5 ? '<button class="sm" data-action="refresh-summary">Refresh summary</button>' : '') +
     '<button class="sm" data-action="rename-area">Rename</button>' +
-    (r.areas.length > 1 ? '<button class="sm" data-action="merge-area">Merge into…</button>' : '') +
+    (allAreas.length > 1 ? '<button class="sm" data-action="merge-area">Merge into…</button>' : '') +
     '<button class="d sm" data-action="remove-area">Remove</button></div>' +
-    '<div class="meta">' + esc(a.description || "Description pending.") + (a.aliases.length ? ' · also called: ' + a.aliases.map(esc).join(", ") : '') + '</div>' +
+    '<div class="meta">' + esc(a.description || "Description pending.") + (a.aliases.length ? ' · also called: ' + a.aliases.map(esc).join(", ") : '') +
+    (a.private ? ' · hidden from apps unless allowed in Settings → Connected apps' : '') + '</div>' +
     (a.summary ? '<div class="summary-box"><div class="meta" style="margin-bottom:.25rem">Living summary · updated ' + fmt(a.summary_updated_at) + (a.summary_dirty ? ' (refresh queued)' : '') + '</div>' + esc(a.summary) + '</div>' : '') +
     '</div>').join("")
-    : "No areas yet. They appear once a few memories share a project.";
+    : "No areas yet. They appear once a few memories share a project, or create one above.";
   $("removed").innerHTML = r.removed.length ? "Removed (won't be created again): " + r.removed.map((n) => esc(n) + ' <button class="sm" data-action="unblock-area" data-arg="' + esc(n) + '">Allow again</button>').join(" ") : "";
   $("runs").innerHTML = r.runs.length ? r.runs.map((x) => '<div class="row mem"><span style="flex:1">' + esc(runLabel(x.run)) + ' · ' + x.changes + ' change' + (x.changes === 1 ? '' : 's') + ' · ' + fmt(x.finished) + (x.undone ? ' · undone' : '') + '</span>' +
     (x.undone < x.changes ? '<button class="d sm" data-action="undo-run" data-arg="' + esc(x.run) + '">Undo</button>' : '') + '</div>').join("") : "Nothing yet.";
+}
+async function createAreaUi() {
+  const name = $("new_area_name").value.trim();
+  if (!name) return toast("Enter an area name");
+  const isPrivate = $("new_area_private").checked;
+  const r = await call("/areas", "POST", { name, private: isPrivate });
+  if (r.ok) { $("new_area_name").value = ""; $("new_area_private").checked = false; toast("Created area " + r.name + (r.private ? " (private)" : "")); await loadAreas(); loadApps(); }
+}
+async function toggleAreaPrivate(name, isPrivate) {
+  const r = await call("/areas/" + encodeURIComponent(name), "PATCH", { private: isPrivate });
+  if (r.ok) { toast(name + " is now " + (r.private ? "private" : "shared")); await loadAreas(); loadApps(); }
 }
 async function refreshSummary(name) {
   toast("Refreshing summary for " + name + "…");
@@ -807,6 +900,7 @@ async function loadSkills() {
   }
   $("skills-list").innerHTML = rows.map((s) => {
     const meta = [
+      s.enabled && ('<code>skill://' + esc(s.slug) + '/SKILL.md</code>'),
       s.source && ("source: " + esc(s.source)),
       "updated " + fmt(s.updated_at),
       s.source_url && ('<a href="' + esc(s.source_url) + '" target="_blank" rel="noopener">source URL</a>'),
@@ -943,7 +1037,12 @@ function edit(id, card) {
   cancel.onclick = refresh;
   save.onclick = async () => { const r = await call("/memories/" + encodeURIComponent(id), "PATCH", { content: ta.value, type: sel.value }); if (r.ok) { toast(r.warning || "Saved & re-embedded"); refresh(); } };
 }
-async function addOne() { const r = await call("/memories", "POST", { content: $("newc").value, type: $("newt").value, status: "active", source: "ui" }); if (r.ok) { $("newc").value = ""; toast(r.duplicate ? "Already exists" : "Added"); refresh(); } }
+async function addOne() {
+  const area = $("newa")?.value || "";
+  const body = { content: $("newc").value, type: $("newt").value, status: "active", source: "ui", ...(area ? { area } : {}) };
+  const r = await call("/memories", "POST", body);
+  if (r.ok) { $("newc").value = ""; toast(r.duplicate ? "Already exists" : "Added"); refresh(); }
+}
 async function bulk() {
   const r = await call("/bulk", "POST", { text: $("paste").value, source: $("psrc").value || "ui paste" });
   if (r.ok) { $("pres").textContent = r.active + " added, " + (r.possible_conflicts ? r.possible_conflicts + " flagged as possible conflicts, " : r.needs_review + " sent to review (similar to existing), ") + r.near_duplicates + " near-duplicates skipped, " + r.duplicates + " exact duplicates, " + r.excluded + " excluded, " + r.secrets_skipped + " secret-like skipped" + (r.dedupe_warning || r.warning ? " (" + (r.dedupe_warning || r.warning) + ")" : ""); $("paste").value = ""; refresh(); }
@@ -1026,6 +1125,18 @@ document.addEventListener("click", (e) => {
     case "remove-exclusion": if (arg) removeExclusion(arg); break;
     case "promote-staged": if (arg) promoteStaged(arg); break;
     case "revoke-app": if (arg) revokeApp(arg); break;
+    case "toggle-app-perms": {
+      const card = el.closest(".mem[data-grant-id]");
+      const panel = card?.querySelector(".app-perms");
+      if (panel) panel.style.display = panel.style.display === "none" ? "block" : "none";
+      break;
+    }
+    case "save-app-perms": {
+      const card = el.closest(".mem[data-grant-id]");
+      if (card) saveAppPerms(card);
+      break;
+    }
+    case "toggle-area-private": if (area) toggleAreaPrivate(area, arg === "1"); break;
     case "refresh-summary": if (area) refreshSummary(area); break;
     case "rename-area": if (area) renameArea(area, areaCard); break;
     case "merge-area": if (area) mergeArea(area, areaCard); break;

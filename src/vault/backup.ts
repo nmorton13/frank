@@ -34,6 +34,7 @@ export const RESTORE_KEPT_TABLES = [
   "operating_guide",
   "settings",
   "revoked_grants",
+  "grant_policies",
 ] as const;
 
 export const RESTORE_CLEARED_TABLES = [...RESTORE_GUARDED_TABLES, ...RESTORE_CLEARED_ONLY_TABLES] as const;
@@ -79,8 +80,8 @@ export async function backupVault(deps: BackupDeps, opts: { embeddings?: boolean
     exclusions: all(`SELECT id, pattern_hash, description, created_at FROM exclusions ORDER BY created_at, id`),
     batches: all(`SELECT id, source, added, created_at, undone_at FROM batches ORDER BY created_at, id`),
     audit: all(`SELECT action, memory_id, actor, details, timestamp FROM audit ORDER BY id`),
-    areas: all(`SELECT name, aliases, description, embedding, summary, summary_updated_at, created_by, created_at FROM areas ORDER BY name`)
-      .map((a) => ({ ...a, aliases: JSON.parse(a.aliases), embedding: withEmbeddings && a.embedding ? bufferToBase64(a.embedding) : null })),
+    areas: all(`SELECT name, aliases, description, embedding, summary, summary_updated_at, private, created_by, created_at FROM areas ORDER BY name`)
+      .map((a) => ({ ...a, aliases: JSON.parse(a.aliases), private: Boolean(a.private), embedding: withEmbeddings && a.embedding ? bufferToBase64(a.embedding) : null })),
     sessions: all(`SELECT id, content, source, content_hash, status, created_at, digested_at FROM sessions ORDER BY created_at, id`),
     staged_candidates: all(`SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at FROM staged_candidates ORDER BY created_at, id`)
       .map((s) => ({ ...s, embedding: withEmbeddings && s.embedding ? bufferToBase64(s.embedding) : null })),
@@ -139,9 +140,9 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
       }
       for (const a of b.areas ?? []) {
         const emb = sameModel && a.embedding ? base64ToBuffer(a.embedding) : null;
-        deps.sql.exec(`INSERT INTO areas(name, aliases, description, embedding, summary, summary_updated_at, summary_dirty, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        deps.sql.exec(`INSERT INTO areas(name, aliases, description, embedding, summary, summary_updated_at, summary_dirty, private, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           a.name, JSON.stringify(a.aliases), a.description, emb?.byteLength === EMBED_DIMS * 4 ? emb : null,
-          a.summary ?? null, a.summary_updated_at ?? null, a.summary ? 0 : 1, a.created_by, a.created_at);
+          a.summary ?? null, a.summary_updated_at ?? null, a.summary ? 0 : 1, a.private ? 1 : 0, a.created_by, a.created_at);
       }
       for (const e of b.exclusions)
         deps.sql.exec(`INSERT INTO exclusions(id, pattern_hash, description, created_at) VALUES (?, ?, ?, ?)`, e.id, e.pattern_hash, e.description ?? null, e.created_at);

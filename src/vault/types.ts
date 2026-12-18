@@ -37,7 +37,7 @@ export interface RecallHit extends Memory {
   score: number; matched: ("semantic" | "keyword" | "tag")[]; similarity?: number; keyword?: number; relevance?: number;
   harmful_penalty?: number; why?: RecallWhy;
 }
-export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; tag?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean }
+export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; tag?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean; excludeAreas?: string[] }
 
 export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, provenance, seen_count, " +
   "(SELECT s.content FROM memories s WHERE s.id = memories.similar_to) AS similar_content, " +

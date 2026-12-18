@@ -35,18 +35,25 @@ function loadEmbeddings(sql: SqlStorage, ids: string[]): Map<string, Float32Arra
   return out;
 }
 
+function isAreaExcluded(area: string | null, excluded: Set<string>): boolean {
+  if (!excluded.size) return false;
+  return area === null ? excluded.has("general") : excluded.has(area);
+}
+
 export async function recallMemories(
   deps: RecallDeps,
-  input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean },
+  input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean; excludeAreas?: string[] },
 ) {
   const staleDays = deps.staleDays ? deps.staleDays() : PROJECT_STALE_DAYS;
-  const areas = areaDefs(deps.sql);
+  const excluded = new Set(input.excludeAreas ?? []);
+  const areas = areaDefs(deps.sql).filter((a) => !excluded.has(a.name));
   const asked = normalizeArea(input.area);
   const named = areasNamedIn(input.query ?? "", areas);
-  const explicitArea = asked ? resolveArea(asked, areas) : named.length === 1 ? named[0] : null;
+  const rawExplicit = asked ? resolveArea(asked, areas) : named.length === 1 ? named[0] : null;
+  const explicitArea = rawExplicit && !excluded.has(rawExplicit) ? rawExplicit : null;
   // Agent recall has Clef judge the matches; dashboard search stays on embedding-and-keyword scoring.
-  const found = await searchMemories(deps, { ...input, area: explicitArea, judge: !!input.complete });
-  const area = found.area;
+  const found = await searchMemories(deps, { ...input, area: explicitArea, judge: !!input.complete, excludeAreas: input.excludeAreas });
+  const area = found.area && !excluded.has(found.area) ? found.area : null;
   const attachWhy = (m: Memory | RecallHit, bucket: RecallWhy["bucket"]): Memory | RecallHit => {
     if (!input.explain) return m;
     const h = m as RecallHit;
@@ -92,15 +99,17 @@ export async function recallMemories(
     }
   }
   const partial: string[] = [];
-  const general = wholeArea(deps.sql, input, null, GENERAL_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
-  if (general || input.type) add("general", "general", general);
-  else {
-    const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, null, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays, area);
-    if (prefs) add("general preferences", "general_prefs", prefs);
+  if (!excluded.has("general")) {
+    const general = wholeArea(deps.sql, input, null, GENERAL_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
+    if (general || input.type) add("general", "general", general);
     else {
-      const some = preferencesThatFit(deps.sql, input, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays, area);
-      for (const m of some.rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(attachWhy(m, "general_prefs")); }
-      partial.push(`general preferences: ${some.rows.length} of ${some.total} (confirmed first, then newest)`);
+      const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, null, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays, area);
+      if (prefs) add("general preferences", "general_prefs", prefs);
+      else {
+        const some = preferencesThatFit(deps.sql, input, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays, area);
+        for (const m of some.rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(attachWhy(m, "general_prefs")); }
+        partial.push(`general preferences: ${some.rows.length} of ${some.total} (confirmed first, then newest)`);
+      }
     }
   }
   return {
@@ -174,12 +183,14 @@ function wholeArea(
 
 export async function searchMemories(
   deps: RecallDeps,
-  input: { query: string; limit?: number; type?: string; status?: string; area?: string | null; judge?: boolean },
+  input: { query: string; limit?: number; type?: string; status?: string; area?: string | null; judge?: boolean; excludeAreas?: string[] },
 ) {
   const limit = Math.min(Math.max(input.limit ?? 8, 1), 50);
   const query = (input.query ?? "").trim();
   if (!query) return { mode: "none", results: [] as RecallHit[] };
+  const excluded = new Set(input.excludeAreas ?? []);
   const allowed = (m: Memory) =>
+    !isAreaExcluded(m.area, excluded) &&
     (input.type ? m.type === input.type : true) &&
     (input.status ? m.status === input.status : m.status === "active" || m.status === "proposed");
   const rows = new Map<string, Memory>();

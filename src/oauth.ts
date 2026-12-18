@@ -4,6 +4,7 @@
 import type { AuthRequest } from "@cloudflare/workers-oauth-provider";
 import type { Env } from "./env";
 import { fillOwner } from "./helpers";
+import { WRITE_MODES, type WriteMode } from "./vault/policies";
 
 export const OAUTH_USER_ID = "owner";
 
@@ -23,7 +24,8 @@ function page(body: string, status = 200, headers?: Headers) {
 .card{border:1px solid #e5e7eb;border-radius:12px;padding:1.4rem}h1{font-size:1.2rem;margin:0 0 .8rem}
 .meta{color:#6b7280;font-size:13px}.warn{background:#fef3c7;color:#92400e;padding:.5rem .7rem;border-radius:8px;font-size:13px}
 .err{background:#fee2e2;color:#991b1b;padding:.5rem .7rem;border-radius:8px;font-size:13px}
-input{width:100%;font:inherit;padding:.5rem;border:1px solid #e5e7eb;border-radius:8px;box-sizing:border-box}
+input,select{width:100%;font:inherit;padding:.5rem;border:1px solid #e5e7eb;border-radius:8px;box-sizing:border-box;background:#fff;color:#111827}
+label.fld{display:block;margin-top:.75rem;font-size:13px;color:#374151}label.fld span{display:block;margin-bottom:.25rem;font-weight:500}
 .row{display:flex;gap:.6rem;margin-top:1rem}button{flex:1;font:inherit;padding:.55rem;border-radius:8px;border:1px solid #e5e7eb;background:#fff;cursor:pointer}
 button.p{background:#2563eb;color:#fff;border-color:#2563eb}code{font-size:12px;word-break:break-all}</style></head>
 <body><div class="card">${body}</div></body></html>`,
@@ -47,6 +49,13 @@ ${d.redirectIsLoopback ? `<p class="warn">The redirect goes to a local app on th
 ${error ? `<p class="err">${esc(error)}</p>` : ""}
 <form method="post" action="${esc(action)}">
 <input type="hidden" name="handle" value="${esc(handle)}">
+<label class="fld"><span>Display name (optional)</span><input name="display_name" maxlength="80" placeholder="${esc(d.clientName)}"></label>
+<label class="fld"><span>Access level</span><select name="write_mode">
+  <option value="default" selected>Default (follows vault approval mode)</option>
+  <option value="propose_only">Propose only (Inbox review; no delete or bulk import)</option>
+  <option value="read_only">Read only (cannot write or propose)</option>
+</select></label>
+<p class="meta">Private areas stay hidden by default until you allow this app in Settings → Connected apps.</p>
 <p class="meta">Signed in as <b>${esc(signedInAs)}</b>.</p>
 <div class="row"><button name="decision" value="deny">Deny</button><button class="p" name="decision" value="approve">Approve</button></div>
 </form>`,
@@ -102,14 +111,21 @@ export async function handleAuthorize(
     const approved = await env.OAUTH_PROVIDER.approveConsent(req, handle);
     const { clientId, redirectUri, scope } = approved.request;
     const clientName = await nameOf(clientId);
+    const rawDisplay = String(form.get("display_name") ?? "").trim().slice(0, 80);
+    const displayName = rawDisplay || null;
+    const rawMode = String(form.get("write_mode") ?? "default");
+    const writeMode: WriteMode = (WRITE_MODES as readonly string[]).includes(rawMode) ? (rawMode as WriteMode) : "default";
     const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
       request: approved.request,
       userId: OAUTH_USER_ID,
       scope,
-      metadata: { clientName, approvedAt: new Date().toISOString() },
-      props: { clientId, clientName },
+      metadata: { clientName, displayName, writeMode, approvedAt: new Date().toISOString() },
+      props: { clientId, clientName, displayName, writeMode },
     });
-    await opts.audit("oauth_grant", `oauth:${clientName}`, { approved_by: signedInAs, client_id: clientId, redirect_host: new URL(redirectUri).host || redirectUri });
+    await opts.audit("oauth_grant", `oauth:${displayName || clientName}`, {
+      approved_by: signedInAs, client_id: clientId, display_name: displayName, write_mode: writeMode,
+      redirect_host: new URL(redirectUri).host || redirectUri,
+    });
     const h = new Headers(approved.headers);
     h.set("location", redirectTo);
     return new Response(null, { status: 302, headers: h });
@@ -129,6 +145,8 @@ export async function listConnectedApps(env: Env) {
       out.push({
         grant_id: g.id, client_id: g.clientId, client_name: c?.clientName || g.metadata?.clientName || g.clientId,
         client_uri: c?.clientUri, redirect_uri: g.redirectUri, scope: g.scope,
+        initial_display_name: (g.metadata?.displayName as string | null) ?? null,
+        initial_write_mode: (g.metadata?.writeMode as WriteMode | undefined) ?? "default",
         created_at: new Date(g.createdAt * 1000).toISOString(),
         expires_at: g.expiresAt ? new Date(g.expiresAt * 1000).toISOString() : null,
       });

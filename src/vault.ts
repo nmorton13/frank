@@ -5,7 +5,7 @@ import {
   Backup, contentHash, AREA_SUMMARY_MIN_MEMORIES, fillOwner, isMemoryType, looksLikeSecret,
   MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne, normalizeArea,
   normalizeTag, parseQuality, parseRetentionDays, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
-  qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex,
+  qualityPrompt, resolveArea, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex,
 } from "./helpers";
 import { backendSummary, resolveAiTarget, runChat, useSqliteVectors } from "./vault/ai";
 import {
@@ -17,14 +17,20 @@ import { earliestJobAt, enqueueIndexJobs } from "./vault/jobs";
 import { getIndexStatus, syncIndexJobs } from "./vault/index-sync";
 import { clearMemoryTags, queueTag, tagInBackground } from "./vault/tagging";
 import {
-  areaRuns as getAreaRuns, blockedAreas as getBlockedAreas,
+  areaDefs, areaRuns as getAreaRuns, blockedAreas as getBlockedAreas, createArea as doCreateArea,
   labelArea as labelMemoryArea, labelAreasInBackground, listAreas as queryAreas,
   markAreaSummaryDirty as markAreaDirty, mergeArea as doMergeArea, promoteAreas as doPromoteAreas,
   refreshAreaSummary as doRefreshAreaSummary,
-  relabelAreas as doRelabelAreas, removeArea as doRemoveArea, setMemoryArea as doSetMemoryArea,
+  relabelAreas as doRelabelAreas, removeArea as doRemoveArea, setAreaPrivate as doSetAreaPrivate,
+  setMemoryArea as doSetMemoryArea,
   summarizeAreas as doSummarizeAreas, unblockArea as doUnblockArea, undoAreaRun as doUndoAreaRun,
   writeArea as doWriteArea,
 } from "./vault/areas";
+import {
+  deleteGrantPolicy as doDeleteGrantPolicy, getGrantPolicy as queryGrantPolicy,
+  listGrantPolicies as queryGrantPolicies, resolveEffectivePolicy as doResolveEffectivePolicy,
+  upsertGrantPolicy as doUpsertGrantPolicy, type GrantPolicyPatch,
+} from "./vault/policies";
 import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerge, undoMerge as doUndoMerge } from "./vault/merge";
 import { recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
@@ -71,8 +77,17 @@ export class MemoryVault extends DurableObject<Env> {
   private areaDeps() {
     return { sql: this.sql, env: this.env, scheduleAlarm: () => this.scheduleAlarm() };
   }
-  async refreshAreaSummary(name: string, actor = "ui", opts?: { refreshDescription?: boolean }) { return doRefreshAreaSummary(this.areaDeps(), name, actor, opts); }
-  async setMemoryArea(id: string, area: string | null, actor = "ui") { return doSetMemoryArea(this.areaDeps(), id, area, actor); }
+  async createArea(input: { name: string; description?: string; private?: boolean }, actor = "ui") { return doCreateArea(this.areaDeps(), input, actor); }
+  async setAreaPrivate(name: string, isPrivate: boolean, actor = "ui") { return doSetAreaPrivate(this.sql, name, isPrivate, actor); }
+  async refreshAreaSummary(name: string, actor = "ui", opts?: { refreshDescription?: boolean; excludeAreas?: string[] }) {
+    if (opts?.excludeAreas?.length) {
+      const n = normalizeArea(name);
+      const target = n ? resolveArea(n, areaDefs(this.sql)) ?? n : null;
+      if (target && opts.excludeAreas.includes(target)) return { ok: false, error: `no area named ${name}` };
+    }
+    return doRefreshAreaSummary(this.areaDeps(), name, actor, opts);
+  }
+  async setMemoryArea(id: string, area: string | null, actor = "ui", opts?: { excludeAreas?: string[] }) { return doSetMemoryArea(this.areaDeps(), id, area, actor, opts); }
   async mergeArea(from: string, into: string, actor = "ui") { return doMergeArea(this.areaDeps(), from, into, actor); }
   async removeArea(name: string, actor = "ui") { return doRemoveArea(this.areaDeps(), name, actor); }
   async removedAreas() { return getBlockedAreas(this.sql); }
@@ -80,6 +95,15 @@ export class MemoryVault extends DurableObject<Env> {
   async areaRuns(limit = 20) { return getAreaRuns(this.sql, limit); }
   async undoAreaRun(run: string, actor = "ui") { return doUndoAreaRun(this.sql, run, actor); }
   async listAreas() { return queryAreas(this.sql); }
+
+  // ---------- per-grant OAuth policies ----------
+  async getGrantPolicy(grantId: string) { return queryGrantPolicy(this.sql, grantId); }
+  async listGrantPolicies() { return queryGrantPolicies(this.sql); }
+  async upsertGrantPolicy(grantId: string, patch: GrantPolicyPatch, actor = "ui") { return doUpsertGrantPolicy(this.sql, grantId, patch, actor); }
+  async deleteGrantPolicy(grantId: string) { doDeleteGrantPolicy(this.sql, grantId); return { ok: true }; }
+  async resolveEffectivePolicy(grantId: string, defaults?: { displayName?: string | null; writeMode?: "default" | "propose_only" | "read_only" }) {
+    return doResolveEffectivePolicy(this.sql, grantId, defaults);
+  }
 
   // ---------- merging repeats (delegated to ./vault/merge.ts) ----------
   private mergeDeps() {
@@ -210,13 +234,22 @@ export class MemoryVault extends DurableObject<Env> {
   // ---------- writes ----------
   async remember(input: {
     content: string; type?: string; source?: string; status?: string; supersedes?: string;
-    source_date?: string; area?: string; actor?: string; owner_requested?: boolean;
+    source_date?: string; area?: string; actor?: string; owner_requested?: boolean; excludeAreas?: string[];
   }): Promise<{
     ok: boolean; id?: string; status?: MemoryStatus | "not_stored" | "excluded"; type?: MemoryType;
     supersedes?: string | null; area?: string; note?: string; duplicate?: boolean; message?: string;
     error?: string; reason?: string; indexed?: number; index_pending?: number; warning?: string;
   }> {
     const actor = input.actor ?? "agent";
+    const excludedAreas = new Set(input.excludeAreas ?? []);
+    const isHidden = (a: string | null) => excludedAreas.size > 0 && (a === null ? excludedAreas.has("general") : excludedAreas.has(a));
+    if (input.area !== undefined && input.area.trim()) {
+      const lower = input.area.trim().toLowerCase();
+      if (lower === "general" && excludedAreas.has("general")) return { ok: false, error: "area not permitted for this app" };
+      const norm = normalizeArea(input.area);
+      const target = norm ? resolveArea(norm, areaDefs(this.sql)) ?? norm : null;
+      if (target && excludedAreas.has(target)) return { ok: false, error: "area not permitted for this app" };
+    }
     const content = (input.content ?? "").trim();
     if (!content) return { ok: false, error: "content is empty" };
     if (content.length > MAX_CONTENT_LEN) return { ok: false, error: `content too long (max ${MAX_CONTENT_LEN} chars); split into separate memories` };
@@ -236,7 +269,7 @@ export class MemoryVault extends DurableObject<Env> {
     let supersedes: string | null = null;
     if (input.supersedes) {
       const old = this.get(input.supersedes);
-      if (!old) return { ok: false, error: `supersedes: memory ${input.supersedes} not found` };
+      if (!old || isHidden(old.area)) return { ok: false, error: `supersedes: memory ${input.supersedes} not found` };
       supersedes = old.id;
     }
     const type: MemoryType = isMemoryType(input.type) ? input.type : "note";
@@ -250,6 +283,9 @@ export class MemoryVault extends DurableObject<Env> {
     const dup = this.findByHash(hash);
     let note: string | undefined;
     if (dup) {
+      if (isHidden(dup.area)) {
+        return { ok: true, duplicate: true, message: "Identical memory already exists." };
+      }
       const handled = await this.handleDuplicate(dup, supersedes, status, actor);
       if (handled.done) return handled.response;
       supersedes = handled.supersedes;
@@ -356,7 +392,7 @@ export class MemoryVault extends DurableObject<Env> {
     };
   }
 
-  async bulkRemember(input: { items?: unknown[]; text?: string; source?: string; actor?: string }) {
+  async bulkRemember(input: { items?: unknown[]; text?: string; source?: string; actor?: string; excludeAreas?: string[] }) {
     return bulkRememberVault(this.importDeps(), input);
   }
 
@@ -376,18 +412,33 @@ export class MemoryVault extends DurableObject<Env> {
    * preferences, or as many of those as fit); `complete` lists what was included in full ("general" or "general
    * preferences") and `partial` what was cut to fit.
    */
-  async recall(input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean }) {
+  async recall(input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean; excludeAreas?: string[] }) {
     return recallMemories({ sql: this.sql, env: this.env, staleDays: () => this.projectStaleDays() }, input);
   }
 
   async listMemories(filters: ListFilters = {}, limit = 50, offset = 0) {
     const where: string[] = []; const args: unknown[] = [];
+    const excluded = new Set(filters.excludeAreas ?? []);
     if (filters.type) { where.push("type = ?"); args.push(filters.type); }
     if (filters.status) { where.push("status = ?"); args.push(filters.status); }
     if (filters.batch_id) { where.push("batch_id = ?"); args.push(filters.batch_id); }
     if (filters.q) { where.push(PHRASE_MATCH); args.push(filters.q); }
-    if (filters.area === "general") where.push("area IS NULL");
-    else if (filters.area) { where.push("area = ?"); args.push(normalizeArea(filters.area)); }
+    if (filters.area === "general") {
+      if (excluded.has("general")) return { total: 0, limit, offset, memories: [] };
+      where.push("area IS NULL");
+    } else if (filters.area) {
+      const norm = normalizeArea(filters.area);
+      if (!norm || excluded.has(norm)) return { total: 0, limit, offset, memories: [] };
+      where.push("area = ?"); args.push(norm);
+    }
+    if (excluded.size) {
+      const named = [...excluded].filter((a) => a !== "general");
+      if (excluded.has("general")) where.push("area IS NOT NULL");
+      if (named.length) {
+        where.push(`(area IS NULL OR area NOT IN (${named.map(() => "?").join(",")}))`);
+        args.push(...named);
+      }
+    }
     if (filters.tag) {
       const tag = normalizeTag(filters.tag);
       if (tag) { where.push(`id IN (SELECT memory_id FROM memory_tags WHERE tag = ?)`); args.push(tag); }
@@ -413,9 +464,11 @@ export class MemoryVault extends DurableObject<Env> {
   async getMemory(id: string) { return this.get(id); }
 
   /** Walk a memory's replacement chain (oldest -> newest) plus any linked similar memory. */
-  async getHistory(id: string) {
+  async getHistory(id: string, opts?: { excludeAreas?: string[] }) {
+    const excluded = new Set(opts?.excludeAreas ?? []);
+    const isHidden = (m: Memory | null) => !!m && excluded.size > 0 && (m.area === null ? excluded.has("general") : excluded.has(m.area));
     const start = this.get(id);
-    if (!start) return { ok: false, error: "not found" };
+    if (!start || isHidden(start)) return { ok: false, error: "not found" };
     const seen = new Set<string>([start.id]);
     const before: Memory[] = [];
     let cur: Memory | null = start;
@@ -423,7 +476,7 @@ export class MemoryVault extends DurableObject<Env> {
       const prev = this.get(cur.supersedes);
       if (!prev) break;
       seen.add(prev.id);
-      before.unshift(prev);
+      if (!isHidden(prev)) before.unshift(prev);
       cur = prev;
     }
     const after: Memory[] = [];
@@ -432,10 +485,11 @@ export class MemoryVault extends DurableObject<Env> {
       const next = hydrateMemory(this.sql.exec(`SELECT ${COLS} FROM memories WHERE supersedes = ? ORDER BY created_at DESC LIMIT 1`, nextId).toArray()[0]);
       if (!next || seen.has(next.id)) break;
       seen.add(next.id);
-      after.push(next);
+      if (!isHidden(next)) after.push(next);
       nextId = next.id;
     }
-    const similar = start.similar_to && !seen.has(start.similar_to) ? this.get(start.similar_to) : null;
+    const rawSimilar = start.similar_to && !seen.has(start.similar_to) ? this.get(start.similar_to) : null;
+    const similar = rawSimilar && !isHidden(rawSimilar) ? rawSimilar : null;
     return { ok: true, id: start.id, chain: [...before, start, ...after], ...(similar ? { similar } : {}) };
   }
 
@@ -464,9 +518,10 @@ export class MemoryVault extends DurableObject<Env> {
    * - harmful: increments harmful_count (weighted 4x vs helpful) and records flagged_reason for Inbox review.
    * - clear: owner clears harmful flags after reviewing.
    */
-  async reportOutcome(id: string, signal: "helpful" | "harmful" | "clear", opts: { reason?: string; actor?: string } = {}) {
+  async reportOutcome(id: string, signal: "helpful" | "harmful" | "clear", opts: { reason?: string; actor?: string; excludeAreas?: string[] } = {}) {
     const m = this.get(id);
-    if (!m) return { ok: false, error: "not found" };
+    const excluded = new Set(opts.excludeAreas ?? []);
+    if (!m || (excluded.size > 0 && (m.area === null ? excluded.has("general") : excluded.has(m.area)))) return { ok: false, error: "not found" };
     const actor = opts.actor ?? "agent";
     if (signal === "clear") {
       this.sql.exec(`UPDATE memories SET harmful_count = 0, flagged_reason = NULL WHERE id = ?`, id);
@@ -618,15 +673,28 @@ export class MemoryVault extends DurableObject<Env> {
    * A phrase forgets at most FORGET_PAGE memories per call, oldest first, so a dry run previews exactly
    * what the next call deletes; `remaining` says how many more matches a further call would reach.
    */
-  async forget(input: { id?: string; query?: string; dry_run?: boolean; actor?: string }) {
+  async forget(input: { id?: string; query?: string; dry_run?: boolean; actor?: string; excludeAreas?: string[] }) {
     const actor = input.actor ?? "agent";
+    const excluded = new Set(input.excludeAreas ?? []);
+    const isHidden = (m: Memory) => excluded.size > 0 && (m.area === null ? excluded.has("general") : excluded.has(m.area));
     let targets: Memory[] = [];
     let total = 0;
-    if (input.id) { const m = this.get(input.id); if (m) targets = [m]; total = targets.length; }
+    if (input.id) { const m = this.get(input.id); if (m && !isHidden(m)) targets = [m]; total = targets.length; }
     else if (input.query && input.query.trim().length >= 3) {
       const q = input.query.trim();
-      total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${PHRASE_MATCH}`, q).one().n as number;
-      targets = this.sql.exec(`SELECT ${COLS} FROM memories WHERE ${PHRASE_MATCH} ORDER BY created_at, id LIMIT ?`, q, FORGET_PAGE).toArray().map((r) => hydrateMemory(r)!);
+      const where = [PHRASE_MATCH];
+      const args: unknown[] = [q];
+      if (excluded.size) {
+        const named = [...excluded].filter((a) => a !== "general");
+        if (excluded.has("general")) where.push("area IS NOT NULL");
+        if (named.length) {
+          where.push(`(area IS NULL OR area NOT IN (${named.map(() => "?").join(",")}))`);
+          args.push(...named);
+        }
+      }
+      const w = where.join(" AND ");
+      total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${w}`, ...args).one().n as number;
+      targets = this.sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY created_at, id LIMIT ?`, ...args, FORGET_PAGE).toArray().map((r) => hydrateMemory(r)!);
     } else return { ok: false, error: "provide id, or a query of at least 3 characters" };
     const remaining = total - targets.length;
     if (input.dry_run) return {

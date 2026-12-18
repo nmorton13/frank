@@ -613,4 +613,67 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     const goneGet = await mcpRpc(w, app.access, "prompts/get", { name: "lazy-skill", arguments: {} });
     expect(goneGet.result.messages[0].content.text).toContain("no longer available");
   });
+
+  it("exposes enabled skills via Skills over MCP (SEP-2640): capabilities, skills/list, skills/get, and skill:// resources", async () => {
+    const w = createWorker();
+    const app = await w.connect("Skills Spec App");
+    const created = await w.h.vault.createSkill({
+      slug: "reframe",
+      name: "Reframe",
+      description: "Teach expert domain vocabulary: rewrite vague prompts cleanly",
+      content: "# Reframe\n\nFind the domain words first.",
+    }, "ui");
+    expect(created.ok).toBe(true);
+    const disabled = await w.h.vault.createSkill({
+      slug: "hidden-disabled",
+      name: "Disabled Skill",
+      description: "Should never appear",
+      content: "Disabled body",
+      enabled: false,
+    }, "ui");
+    expect(disabled.ok).toBe(true);
+
+    // 1. initialize advertises io.modelcontextprotocol/skills and resources capabilities
+    const init = await mcpRpc(w, app.access, "initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "test-client", version: "1.0.0" },
+    });
+    expect(init.result.capabilities.resources).toBeDefined();
+    expect(init.result.capabilities.extensions?.["io.modelcontextprotocol/skills"]).toBeDefined();
+
+    // 2. skills/list returns active enabled skills with skill:// URI, frontmatter, and sha256 digest
+    const list = await mcpRpc(w, app.access, "skills/list", {});
+    expect(list.result.skills).toHaveLength(1);
+    const entry = list.result.skills[0];
+    expect(entry.uri).toBe("skill://reframe/SKILL.md");
+    expect(entry.frontmatter.name).toBe("reframe");
+    expect(entry.frontmatter.description).toBe("Teach expert domain vocabulary: rewrite vague prompts cleanly");
+    expect(entry.resources).toHaveLength(1);
+    expect(entry.resources[0].uri).toBe("skill://reframe/SKILL.md");
+    expect(entry.resources[0].digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(entry.resources[0].size).toBeGreaterThan(20);
+
+    // 3. skills/get returns the single entry by URI, and errors for disabled/unknown skills
+    const got = await mcpRpc(w, app.access, "skills/get", { uri: "skill://reframe/SKILL.md" });
+    expect(got.result.skill.uri).toBe("skill://reframe/SKILL.md");
+    expect(got.result.skill.resources[0].digest).toBe(entry.resources[0].digest);
+
+    const missing = await mcpRpc(w, app.access, "skills/get", { uri: "skill://hidden-disabled/SKILL.md" });
+    expect(missing.error).toBeDefined();
+
+    // 4. resources/list includes skill://reframe/SKILL.md and resources/read returns bytes matching the advertised sha256
+    const resList = await mcpRpc(w, app.access, "resources/list", {});
+    expect(resList.result.resources.some((r: any) => r.uri === "skill://reframe/SKILL.md")).toBe(true);
+
+    const read = await mcpRpc(w, app.access, "resources/read", { uri: "skill://reframe/SKILL.md" });
+    const text = read.result.contents[0].text as string;
+    expect(text).toContain("name: reframe");
+    expect(text).toContain("# Reframe");
+    const raw = new TextEncoder().encode(text);
+    const digestBytes = new Uint8Array(await crypto.subtle.digest("SHA-256", raw));
+    const hex = [...digestBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    expect(`sha256:${hex}`).toBe(entry.resources[0].digest);
+    expect(raw.byteLength).toBe(entry.resources[0].size);
+  });
 });

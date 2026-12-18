@@ -49,6 +49,7 @@ export interface BackupArea {
   name: string; aliases: string[]; description: string; created_by: string; created_at: string;
   embedding: string | null;
   summary?: string | null; summary_updated_at?: string | null;
+  private?: boolean | number;
 }
 
 export interface BackupSession {

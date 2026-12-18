@@ -41,15 +41,15 @@ Recall is hybrid:
 
 ## MCP tools, resources & write quality check
 
-- **Tools (14):** `get_operating_guide`, `recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `list_memories`, `get_history`, `report_outcome`, `set_memory_area`, `refresh_area_summary`, `forget`, `get_skill`, `propose_skill`.
-- **Resources (2):** `memory://guide` (Operating Guide + approval mode + enabled skills catalog at the top + areas) and `memory://areas` (areas with descriptions, living summaries, and counts).
-- **Prompts:** every active, enabled skill is also registered as an MCP Prompt (with an optional `context` argument) for clients with slash-command prompt pickers.
+- **Tools (14):** `get_operating_guide`, `recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `list_memories`, `get_history`, `report_outcome`, `set_memory_area`, `refresh_area_summary`, `forget`, `get_skill`, `propose_skill`. (Per-app OAuth policies can restrict an app to `propose_only` — hiding `forget`, `bulk_remember`, `set_memory_area`, `refresh_area_summary` and forcing `remember` to `proposed` — or `read_only`.)
+- **Resources & Skills over MCP (SEP-2640):** `memory://guide` (Operating Guide + approval mode + enabled skills catalog at the top + visible areas), `memory://areas` (visible areas with descriptions, living summaries, and counts), plus `io.modelcontextprotocol/skills` (`skill://<slug>/SKILL.md` resources with SHA-256 digests, `skills/list`, and `skills/get`).
+- **Prompts:** every active, enabled skill visible to the caller is also registered as an MCP Prompt (with an optional `context` argument) for clients with slash-command prompt pickers.
 
 Notes on specific tools:
 - `recall`, `remember`, `propose_memory`, and `list_memories` take an optional `area`, though agents don't need to pass it — the vault labels memories and infers a question's area automatically.
 - `set_memory_area` and `refresh_area_summary` let agents re-file misfiled memories or refresh an area's living summary (and description) on request.
 - `log_session` accepts rough session recaps (up to 16 KB, no write-time quality gate, secrets still rejected) for background digestion into a quiet `staged_candidates` table. Candidates promote to your Inbox (`proposed`) only when `explicit_user` with score ≥ 6, when seen ≥ 2 times across sessions (hash or cosine ≥ 0.85), or when Clef flags a contradiction against an active memory.
-- **Skills** are stored separately from memories (never embedded, merged, or auto-activated): manage them in the **Skills** tab (paste `SKILL.md` or import/re-fetch from a GitHub/HTTPS URL). Enabled skills are cataloged at the top of `get_operating_guide` (and `memory://guide`) so agents check them before starting both personal and general tasks, loaded on demand via `get_skill(slug)` (or listed with no slug), and registered as MCP Prompts. Agent-proposed skills via `propose_skill` always wait in your **Inbox** for review, even in `auto` mode.
+- **Skills** are stored separately from memories (never embedded, merged, or auto-activated): manage them in the **Skills** tab (paste `SKILL.md` or import/re-fetch from a GitHub/HTTPS URL). Enabled skills are cataloged at the top of `get_operating_guide` (and `memory://guide`) so agents check them before starting both personal and general tasks, loaded on demand via `get_skill(slug)` (or listed with no slug), published via **Skills over MCP** (SEP-2640: `skill://<slug>/SKILL.md` with SHA-256 digests, `skills/list`, `skills/get`), and registered as MCP Prompts. Agent-proposed skills via `propose_skill` always wait in your **Inbox** for review, even in `auto` mode.
 
 ### Write-time quality check
 Before `remember` or `propose_memory` stores new wording, Workers AI (`QUALITY_MODEL`, Llama 3.3 70B) checks whether it is worth keeping:
@@ -84,11 +84,11 @@ Non-evergreen active `project` memories untouched past the configurable stale wi
 ### Dashboard tabs
 - **Inbox:** pending memory and skill approvals, active conflicts (*Keep this* / *Keep old* / *Not a conflict*), agent-flagged memories (*Dismiss flag*), and stale `project` memories (*Still current* / *Evergreen*), with dark mode and keyboard triage (`j`/`k`/`a`/`r`/`e`).
 - **Memories:** pagination, inline replacement-chain **History**, clickable `#tag` chips, area chips (manual choices are never overwritten automatically), and an **Agent view** search toggle (`explain=1`) showing Clef judging, inferred area, `area_summary`, per-item inclusion reasons (`why` + token estimates), and total packed tokens.
-- **Areas:** descriptions, aliases, living summaries (with Refresh), memory counts, rename/merge/remove, and Undo for recent labeling runs and merges.
-- **Skills:** add, paste `SKILL.md`, import/re-fetch from a GitHub or HTTPS URL, edit, enable/disable, or delete.
+- **Areas:** create areas (including **Private** default-deny areas that stay hidden from OAuth apps and opt out of background auto-labeling), toggle privacy, view descriptions, aliases, living summaries (with Refresh), memory counts, rename/merge/remove, and Undo for recent labeling runs and merges.
+- **Skills:** add, paste `SKILL.md`, import/re-fetch from a GitHub or HTTPS URL, view `skill://<slug>/SKILL.md` URIs, edit, enable/disable, or delete.
 - **Import & Backup:** bulk paste/import, undoable batches, download/restore backups, and forget exclusions.
 - **Activity:** filterable audit log.
-- **Settings & Guide:** **Vault Health (Doctor)** diagnostics with one-click repairs, configurable project staleness, retention settings, guide version history, and an inline diff against the latest default guide.
+- **Settings & Guide:** **Connected apps** with per-grant permissions (custom display names, `default` / `propose_only` / `read_only` access levels, private-area allowlists, hidden shared areas/skills, and instant revoke), **Vault Health (Doctor)** diagnostics with one-click repairs, configurable project staleness, retention settings, guide version history, and an inline diff against the latest default guide.
 
 **Cost and tuning:** one model call per memory the rules can't place, plus one check when landing in an existing area (a few thousand Workers AI neurons for an initial ~100-memory run, then 1–2 calls per new memory). Model, prompts, and thresholds live in `src/helpers/areas.ts`. A smaller model (`llama-3.1-8b-instruct`) invented generic areas, and embedding similarity to area descriptions misfiled too often.
 
@@ -140,7 +140,7 @@ All `/api/*` routes require Cloudflare Access identity (your browser session or 
 - **Guide & settings:** `GET/PUT /api/guide` · `GET /api/guide/default` · `GET /api/guide/versions/:version` · `GET/PUT /api/settings`
 - **Memories:** `GET/POST /api/memories` (`?area=`, `general`, `?tag=`, `?conflicts=1`, `?flagged=1`, `?stale=1`) · `PATCH/DELETE /api/memories/:id` · `GET /api/memories/:id/history` · `POST /api/memories/:id/{approve,reject,forget,touch,evergreen,outcome,conflict}` (`approve?supersede_similar=1`) · `POST /api/memories/:id/area` · `GET /api/recall?q=` (`&area=`, `&complete=1`, `&explain=1`)
 - **Sessions & staging:** `GET/POST /api/sessions` · `GET /api/staged` · `POST /api/staged/:id/promote`
-- **Areas & merges:** `GET /api/areas` · `POST /api/areas/:name/{merge,summarize,unblock}` · `DELETE /api/areas/:name` · `POST /api/areas/undo-run` · `GET /api/merges` · `POST /api/merges/undo` (`{id}`)
+- **Areas & merges:** `GET/POST /api/areas` · `PATCH /api/areas/:name` (`{private}`) · `POST /api/areas/:name/{merge,summarize,unblock}` · `DELETE /api/areas/:name` · `POST /api/areas/undo-run` · `GET /api/merges` · `POST /api/merges/undo` (`{id}`)
 - **Skills:** `GET/POST /api/skills` (`?status=`, `?enabled=1`) · `POST /api/skills/import-url` · `PATCH/DELETE /api/skills/:id` · `POST /api/skills/:id/{approve,reject}`
 - **Imports, backups & audit:** `POST /api/bulk` · `GET /api/batches` · `POST /api/batches/:id/undo` · `GET /api/exclusions` · `DELETE /api/exclusions/:id` · `GET /api/audit` · `GET /api/export?format=md|json` · `GET /api/backup` (`?embeddings=0`) · `POST /api/restore?replace=1` · `POST /api/reindex?reembed=1`
-- **OAuth:** `GET /api/oauth/grants` · `DELETE /api/oauth/grants/:id` · `GET /api/oauth/clients` · `DELETE /api/oauth/clients/:id`
+- **OAuth:** `GET /api/oauth/grants` · `PUT /api/oauth/grants/:id/policy` · `DELETE /api/oauth/grants/:id` · `GET /api/oauth/clients` · `DELETE /api/oauth/clients/:id`

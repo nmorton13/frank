@@ -10,6 +10,7 @@ import { buildMcpServer } from "./mcp";
 import { handleAuthorize, listConnectedApps, OAUTH_USER_ID } from "./oauth";
 import { renderUi } from "./ui";
 import type { MemoryVault } from "./vault";
+import { WRITE_MODES, type WriteMode } from "./vault/policies";
 
 export { MemoryVault } from "./vault";
 
@@ -138,6 +139,21 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   }
   if (p === "/areas" && m === "GET")
     return json({ areas: await vault.listAreas(), removed: await vault.removedAreas(), runs: await vault.areaRuns() });
+  if (p === "/areas" && m === "POST") {
+    const b = await body();
+    const res = await vault.createArea({
+      name: String(b.name ?? ""),
+      description: typeof b.description === "string" ? b.description : undefined,
+      private: Boolean(b.private),
+    }, "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
+  if ((r = p.match(/^\/areas\/([\w-]+)$/)) && m === "PATCH") {
+    const b = await body();
+    if (typeof b.private !== "boolean") return json({ ok: false, error: "private boolean is required" }, 400);
+    const res = await vault.setAreaPrivate(r[1], b.private, "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
   if ((r = p.match(/^\/areas\/([\w-]+)\/summarize$/)) && m === "POST") return json(await vault.refreshAreaSummary(r[1], "ui"));
   if ((r = p.match(/^\/areas\/([\w-]+)\/merge$/)) && m === "POST") return json(await vault.mergeArea(r[1], String((await body()).into ?? ""), "ui"));
   if ((r = p.match(/^\/areas\/([\w-]+)\/unblock$/)) && m === "POST") return json(await vault.unblockArea(r[1], "ui"));
@@ -150,11 +166,25 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     return json(await vault.bulkRemember({ items: Array.isArray(b.items) ? b.items : undefined, text: b.text, source: b.source ?? "ui paste", actor: "ui" }));
   }
   if (p === "/oauth/grants" && m === "GET") return json(await connectedApps(env, vault));
+  if ((r = p.match(/^\/oauth\/grants\/([^/]+)\/policy$/)) && m === "PUT") {
+    const grantId = decodeURIComponent(r[1]);
+    const b = await body();
+    const patch = {
+      ...(b.display_name !== undefined ? { display_name: b.display_name === null ? null : String(b.display_name) } : {}),
+      ...(b.write_mode !== undefined ? { write_mode: String(b.write_mode) as WriteMode } : {}),
+      ...(Array.isArray(b.allowed_private_areas) ? { allowed_private_areas: b.allowed_private_areas.map(String) } : {}),
+      ...(Array.isArray(b.denied_areas) ? { denied_areas: b.denied_areas.map(String) } : {}),
+      ...(Array.isArray(b.denied_skills) ? { denied_skills: b.denied_skills.map(String) } : {}),
+    };
+    const res = await vault.upsertGrantPolicy(grantId, patch, "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
   if ((r = p.match(/^\/oauth\/grants\/([^/]+)$/)) && m === "DELETE") {
     const grantId = decodeURIComponent(r[1]);
     const app = ((await listConnectedApps(env)) as any[]).find((g) => g.grant_id === grantId);
     // Record first: from here on /mcp and refresh refuse this grant, even if KV is slow or a refresh writes it back.
     await vault.recordRevokedGrants([{ grant_id: grantId, client_id: app?.client_id }]);
+    await vault.deleteGrantPolicy(grantId);
     await env.OAUTH_PROVIDER.revokeGrant(grantId, OAUTH_USER_ID);
     // Also remove the dynamically registered client so its client_id can't be reused silently.
     if (qp.get("delete_client") === "1" && app) await env.OAUTH_PROVIDER.deleteClient(app.client_id);
@@ -170,7 +200,10 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     // Deleting a client also cuts off every grant it holds.
     const grants = ((await listConnectedApps(env)) as any[]).filter((g) => g.client_id === id);
     await vault.recordRevokedGrants(grants.map((g) => ({ grant_id: g.grant_id, client_id: id })));
-    for (const g of grants) await env.OAUTH_PROVIDER.revokeGrant(g.grant_id, OAUTH_USER_ID);
+    for (const g of grants) {
+      await vault.deleteGrantPolicy(g.grant_id);
+      await env.OAUTH_PROVIDER.revokeGrant(g.grant_id, OAUTH_USER_ID);
+    }
     await env.OAUTH_PROVIDER.deleteClient(id);
     await vault.logAudit("oauth_delete_client", "ui", { client_id: id });
     return json({ ok: true });
@@ -285,17 +318,33 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
 }
 
 /** Props attached to authenticated /mcp requests (set from the approved OAuth grant). */
-interface McpProps { clientId?: string; clientName?: string }
+interface McpProps { clientId?: string; clientName?: string; displayName?: string | null; writeMode?: WriteMode }
 
 /**
- * Connected apps, minus revoked grants. A refresh that raced a revoke can write a grant back into KV;
- * such a grant can't be used (see mcpApiHandler), and is revoked again here so it disappears.
+ * Connected apps, minus revoked grants, enriched with per-grant policies. A refresh that raced a revoke can write
+ * a grant back into KV; such a grant can't be used (see mcpApiHandler), and is revoked again here so it disappears.
  */
 async function connectedApps(env: Env, vault: DurableObjectStub<MemoryVault>) {
-  const revoked = new Set(await vault.revokedGrantIds());
-  const apps = (await listConnectedApps(env)) as { grant_id: string }[];
-  for (const a of apps.filter((a) => revoked.has(a.grant_id))) await env.OAUTH_PROVIDER.revokeGrant(a.grant_id, OAUTH_USER_ID);
-  return apps.filter((a) => !revoked.has(a.grant_id));
+  const [revokedList, rawApps, policies] = await Promise.all([
+    vault.revokedGrantIds(),
+    listConnectedApps(env) as Promise<{ grant_id: string; initial_display_name?: string | null; initial_write_mode?: WriteMode }[]>,
+    vault.listGrantPolicies(),
+  ]);
+  const revoked = new Set(revokedList);
+  const byGrant = new Map(policies.map((p) => [p.grant_id, p]));
+  for (const a of rawApps.filter((a) => revoked.has(a.grant_id))) await env.OAUTH_PROVIDER.revokeGrant(a.grant_id, OAUTH_USER_ID);
+  return rawApps.filter((a) => !revoked.has(a.grant_id)).map((a) => {
+    const p = byGrant.get(a.grant_id);
+    const fallbackMode = a.initial_write_mode && (WRITE_MODES as readonly string[]).includes(a.initial_write_mode) ? a.initial_write_mode : "default";
+    return {
+      ...a,
+      display_name: p ? p.display_name : (a.initial_display_name ?? null),
+      write_mode: p ? p.write_mode : fallbackMode,
+      allowed_private_areas: p?.allowed_private_areas ?? [],
+      denied_areas: p?.denied_areas ?? [],
+      denied_skills: p?.denied_skills ?? [],
+    };
+  });
 }
 
 /** Grant id from an access token issued by the provider ("userId:grantId:secret"). */
@@ -318,10 +367,15 @@ const mcpApiHandler = {
     // KV is eventually consistent and a refresh can race a revoke, so check the vault's own revoked list.
     const grantId = grantIdOf(req);
     if (!grantId) return revokedResponse();
-    const [revoked, skills] = await Promise.all([vault.isGrantRevoked(grantId), vault.listActiveSkillSummaries()]);
+    const [revoked, skills, policy] = await Promise.all([
+      vault.isGrantRevoked(grantId),
+      vault.listActiveSkillSummaries(),
+      vault.resolveEffectivePolicy(grantId, { displayName: props.displayName, writeMode: props.writeMode }),
+    ]);
     if (revoked) return revokedResponse();
     const allowedHostnames = mcpAllowedHostnames(env);
-    return createMcpHandler(() => buildMcpServer(vault, { client: props.clientName, ownerName: env.OWNER_NAME, skills }), {
+    const client = policy.displayName || props.clientName;
+    return createMcpHandler(() => buildMcpServer(vault, { client, ownerName: env.OWNER_NAME, skills, policy }), {
       route: "/mcp",
       ...(allowedHostnames?.length ? { allowedHostnames } : {}),
     })(req, env, ctx);

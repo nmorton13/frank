@@ -9,6 +9,7 @@ import {
 import { runChat } from "./ai";
 import { embedTexts } from "./index-sync";
 import { deleteJob, enqueueHashJob, failJob, hasJob } from "./jobs";
+import { removeAreaFromPolicies, renameAreaInPolicies } from "./policies";
 import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, audit, getMemory, getSetting, now, setSetting } from "./types";
 
 export interface AreaDeps {
@@ -123,7 +124,7 @@ export function relabelAreas(sql: SqlStorage, run: string) {
 }
 
 async function askAreaModel(deps: AreaDeps, m: { content: string; type: string }, areas: AreaDef[]): Promise<string[]> {
-  const described = deps.sql.exec(`SELECT name, description FROM areas ORDER BY name`).toArray() as { name: string; description: string }[];
+  const described = deps.sql.exec(`SELECT name, description FROM areas WHERE private = 0 ORDER BY name`).toArray() as { name: string; description: string }[];
   const text = await runChat(deps.env, "chat", {
     prompt: areaLabelPrompt(m, described.length ? described : areas.map((a) => ({ name: a.name, description: "" }))),
     maxTokens: 40,
@@ -209,9 +210,10 @@ export async function labelAreasInBackground(deps: AreaDeps): Promise<boolean> {
     now(), AREA_JOB_BATCH,
   ).toArray();
   if (!jobs.length) return false;
-  const areas = areaDefs(sql);
-  const vecs = areaVectors(sql);
-  const blocked = blockedAreas(sql);
+  const privateSet = new Set(sql.exec(`SELECT name FROM areas WHERE private = 1`).toArray().map((r) => r.name as string));
+  const areas = areaDefs(sql).filter((a) => !privateSet.has(a.name));
+  const vecs = areaVectors(sql).filter((v) => !privateSet.has(v.name));
+  const blocked = [...blockedAreas(sql), ...privateSet];
   const run = `background-${now()}`;
   let changed = false;
   const touchedAreas = new Set<string>();
@@ -310,13 +312,56 @@ export async function refreshAreaSummary(deps: AreaDeps, name: string, actor = "
   };
 }
 
-export async function setMemoryArea(deps: AreaDeps, id: string, area: string | null, actor = "ui") {
+export async function createArea(
+  deps: AreaDeps,
+  input: { name: string; description?: string; private?: boolean },
+  actor = "ui",
+) {
+  const { sql } = deps;
+  const n = normalizeArea(input.name);
+  if (!n) return { ok: false, error: "that name is too generic or empty for an area" };
+  const existing = resolveArea(n, areaDefs(sql));
+  if (existing) return { ok: false, error: `area "${existing}" already exists` };
+  const desc = (input.description ?? "").trim().slice(0, 240);
+  const isPrivate = input.private ? 1 : 0;
+  sql.exec(
+    `INSERT INTO areas(name, description, private, created_by, created_at) VALUES (?, ?, ?, 'owner', ?)`,
+    n, desc, isPrivate, now(),
+  );
+  setBlockedAreas(sql, blockedAreas(sql).filter((b) => b !== n));
+  audit(sql, "area_created", null, actor, { name: n, private: Boolean(isPrivate) });
+  await deps.scheduleAlarm();
+  return { ok: true, name: n, private: Boolean(isPrivate) };
+}
+
+export function setAreaPrivate(sql: SqlStorage, name: string, isPrivate: boolean, actor = "ui") {
+  const n = normalizeArea(name);
+  const row = n ? sql.exec(`SELECT name, private FROM areas WHERE name = ?`, n).toArray()[0] : undefined;
+  if (!row) return { ok: false, error: `no area named ${name}` };
+  const next = isPrivate ? 1 : 0;
+  sql.exec(`UPDATE areas SET private = ? WHERE name = ?`, next, n);
+  audit(sql, "area_privacy", null, actor, { name: n, private: Boolean(next) });
+  return { ok: true, name: n, private: Boolean(next) };
+}
+
+export async function setMemoryArea(
+  deps: AreaDeps,
+  id: string,
+  area: string | null,
+  actor = "ui",
+  opts?: { excludeAreas?: string[] },
+) {
+  const excluded = new Set(opts?.excludeAreas ?? []);
   const m = getMemory(deps.sql, id);
   if (!m) return { ok: false, error: "not found" };
+  if (m.area && excluded.has(m.area)) return { ok: false, error: "not found" };
+  if (m.area === null && excluded.has("general")) return { ok: false, error: "not found" };
   const general = area === null || area.trim().toLowerCase() === "general";
+  if (general && excluded.has("general")) return { ok: false, error: "area not permitted for this app" };
   const name = general ? null : normalizeArea(area);
   if (!general && !name) return { ok: false, error: "that name is too generic or empty for an area" };
   const target = name ? resolveArea(name, areaDefs(deps.sql)) ?? name : null;
+  if (target && excluded.has(target)) return { ok: false, error: "area not permitted for this app" };
   if (target && !deps.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, target).toArray().length) {
     deps.sql.exec(`INSERT INTO areas(name, created_by, created_at) VALUES (?, 'owner', ?)`, target, now());
     setBlockedAreas(deps.sql, blockedAreas(deps.sql).filter((b) => b !== target));
@@ -338,17 +383,21 @@ export async function mergeArea(deps: AreaDeps, from: string, into: string, acto
   const target = resolveArea(dst, areaDefs(sql).filter((d) => d.name !== src)) ?? dst;
   if (target === src) return { ok: false, error: "that is the same area" };
   const aliases = [...(JSON.parse(a.aliases as string) as string[]), src!];
-  const existing = sql.exec(`SELECT aliases FROM areas WHERE name = ?`, target).toArray()[0];
+  const existing = sql.exec(`SELECT aliases, private FROM areas WHERE name = ?`, target).toArray()[0];
+  if (existing && Boolean(a.private) && !Boolean(existing.private)) {
+    return { ok: false, error: `cannot merge private area "${src}" into shared area "${target}" (make "${target}" private first)` };
+  }
   if (existing) {
     const merged = [...new Set([...(JSON.parse(existing.aliases as string) as string[]), ...aliases])].filter((x) => x !== target);
     sql.exec(`UPDATE areas SET aliases = ? WHERE name = ?`, JSON.stringify(merged), target);
   } else {
-    sql.exec(`INSERT INTO areas(name, aliases, description, embedding, created_by, created_at) VALUES (?, ?, ?, ?, 'owner', ?)`,
-      target, JSON.stringify(aliases.filter((x) => x !== target)), a.description, a.embedding, now());
+    sql.exec(`INSERT INTO areas(name, aliases, description, embedding, private, created_by, created_at) VALUES (?, ?, ?, ?, ?, 'owner', ?)`,
+      target, JSON.stringify(aliases.filter((x) => x !== target)), a.description, a.embedding, a.private ? 1 : 0, now());
   }
   const moved = sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE area = ?`, src).one().n as number;
   sql.exec(`UPDATE memories SET area = ? WHERE area = ?`, target, src);
   sql.exec(`DELETE FROM areas WHERE name = ?`, src);
+  renameAreaInPolicies(sql, src!, target);
   setBlockedAreas(sql, blockedAreas(sql).filter((b) => b !== target));
   refreshAreaTerms(sql, target);
   audit(sql, existing ? "area_merge" : "area_rename", null, actor, { from: src, into: target, memories: moved });
@@ -361,6 +410,7 @@ export async function removeArea(deps: AreaDeps, name: string, actor = "ui") {
   if (!n || !sql.exec(`SELECT 1 FROM areas WHERE name = ?`, n).toArray().length) return { ok: false, error: `no area named ${name}` };
   const ids = sql.exec(`SELECT id FROM memories WHERE area = ?`, n).toArray().map((r) => r.id as string);
   sql.exec(`DELETE FROM areas WHERE name = ?`, n);
+  removeAreaFromPolicies(sql, n);
   setBlockedAreas(sql, [...blockedAreas(sql), n]);
   for (const id of ids) writeArea(sql, id, null, null, null);
   const areas = areaDefs(sql);
@@ -409,13 +459,14 @@ export function undoAreaRun(sql: SqlStorage, run: string, actor = "ui") {
 }
 
 export function listAreas(sql: SqlStorage) {
-  return sql.exec(`SELECT a.name, a.aliases, a.description, a.summary, a.summary_updated_at, a.summary_dirty, a.created_by, a.created_at,
+  return sql.exec(`SELECT a.name, a.aliases, a.description, a.summary, a.summary_updated_at, a.summary_dirty, a.private, a.created_by, a.created_at,
       (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) AS memories
     FROM areas a ORDER BY a.name`).toArray()
     .map((r) => ({
       name: r.name as string, aliases: JSON.parse(r.aliases as string) as string[], description: r.description as string,
       summary: (r.summary as string | null) ?? null, summary_updated_at: (r.summary_updated_at as string | null) ?? null,
       summary_dirty: Boolean(r.summary_dirty),
+      private: Boolean(r.private),
       created_by: r.created_by as string, created_at: r.created_at as string, memories: r.memories as number,
     }));
 }

@@ -31,8 +31,10 @@ export interface ImportDeps {
  */
 export async function bulkRememberVault(
   deps: ImportDeps,
-  input: { items?: unknown[]; text?: string; source?: string; actor?: string },
+  input: { items?: unknown[]; text?: string; source?: string; actor?: string; excludeAreas?: string[] },
 ) {
+  const excludedAreas = new Set(input.excludeAreas ?? []);
+  const isHidden = (area: string | null) => excludedAreas.size > 0 && (area === null ? excludedAreas.has("general") : excludedAreas.has(area));
   const actor = input.actor ?? "import";
   const batchMeta = metadataProblem({ source: input.source });
   if (batchMeta) return { ok: false, error: batchMeta.error };
@@ -62,8 +64,10 @@ export async function bulkRememberVault(
   type PoolItem = { id: string; content: string; vec: Float32Array };
   const pool: PoolItem[] = [];
   if (vecs) {
-    for (const r of deps.sql.exec(`SELECT id, content, embedding FROM memories WHERE status IN ('active','proposed','superseded') AND embedding IS NOT NULL AND embedded_hash = content_hash`))
+    for (const r of deps.sql.exec(`SELECT id, content, area, embedding FROM memories WHERE status IN ('active','proposed','superseded') AND embedding IS NOT NULL AND embedded_hash = content_hash`)) {
+      if (isHidden((r.area as string | null) ?? null)) continue;
       pool.push({ id: r.id as string, content: r.content as string, vec: unitVector(new Float32Array(r.embedding as ArrayBuffer)) });
+    }
   }
 
   const nearDuplicates: { content: string; matches_id: string; matches: string; similarity: number }[] = [];
