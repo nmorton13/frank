@@ -271,7 +271,7 @@ export async function searchMemories(
     // Skip overly broad tags (>25% of live memories once the vault has >=20) so universal tags (e.g. owner nicknames) don't add noise.
     const liveCount = Number(deps.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed')`).one().n);
     const maxTagFreq = liveCount >= 20 ? Math.max(5, Math.floor(liveCount * 0.25)) : Number.MAX_SAFE_INTEGER;
-    const rawSeedTags = new Set<string>(tagsNamedIn(query, listKnownTags(deps.sql, 200)));
+    const rawSeedTags = new Set<string>(tagsNamedIn(query, listKnownTags(deps.sql, 200, { excludeAreas: input.excludeAreas })));
     for (const id of baseIds.slice(0, 5)) {
       const m = rows.get(id);
       if (m) for (const t of parseStoredTags(m.tags)) rawSeedTags.add(t);

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { listKnownTags } from "../src/vault/tagging";
+import { createVault } from "./support/vault-harness";
 import { createWorker } from "./support/worker-harness";
 
 async function mcpRpc(w: ReturnType<typeof createWorker>, token: string, method: string, params: Record<string, unknown> = {}) {
@@ -266,5 +268,53 @@ describe("private areas and per-app OAuth grant policies", () => {
     expect(res.ok).toBe(true);
     expect(res.status).toBe("proposed");
     expect((await w.h.vault.getMemory(res.id))?.source).toBe("chatgpt (via Phone ChatGPT)");
+  });
+
+  it("never leaks private-area tags into listKnownTags or background tagging prompts", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    expect((await h.vault.createArea({ name: "health", private: true }, "ui")).ok).toBe(true);
+    expect((await h.vault.createArea({ name: "frank-memory", private: false }, "ui")).ok).toBe(true);
+
+    const prompts: string[] = [];
+    h.state.tag = (p) => {
+      prompts.push(p);
+      if (p.includes("lisinopril")) return '["lisinopril", "dr-chen"]';
+      if (p.includes("Cloudflare")) return '["cloudflare"]';
+      return "[]";
+    };
+
+    // Save a private memory first, then a shared memory — both queued in the same tag batch
+    const priv = await h.vault.remember({ content: "Sam takes lisinopril prescribed by Dr Chen", area: "health", actor: "ui" });
+    const shared = await h.vault.remember({ content: "Sam deploys Workers on Cloudflare", area: "frank-memory", actor: "ui" });
+    expect(priv.ok && shared.ok).toBe(true);
+
+    h.makeTagJobsDue();
+    await h.vault.alarm();
+    expect(h.tagJobs()).toEqual([]);
+
+    // Neither tagging prompt should contain private-area tags in its known-tags list
+    expect(prompts.length).toBe(2);
+    const sharedPrompt = prompts.find((p) => p.includes("Cloudflare"))!;
+    expect(sharedPrompt).toBeDefined();
+    expect(sharedPrompt).not.toContain("lisinopril");
+    expect(sharedPrompt).not.toContain("dr-chen");
+
+    // A subsequent tagging run must also omit existing private-only tags from the prompt
+    prompts.length = 0;
+    const shared2 = await h.vault.remember({ content: "Sam uses TypeScript on Workers", area: "frank-memory", actor: "ui" });
+    expect(shared2.ok).toBe(true);
+    h.makeTagJobsDue();
+    await h.vault.alarm();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("cloudflare");
+    expect(prompts[0]).not.toContain("lisinopril");
+    expect(prompts[0]).not.toContain("dr-chen");
+
+    // listKnownTags honors excludePrivate and excludeAreas
+    const sql = (h.vault as any).sql;
+    expect(listKnownTags(sql, 50)).toEqual(expect.arrayContaining(["cloudflare", "lisinopril", "dr-chen"]));
+    expect(listKnownTags(sql, 50, { excludePrivate: true })).toEqual(["cloudflare"]);
+    expect(listKnownTags(sql, 50, { excludeAreas: ["health"] })).toEqual(["cloudflare"]);
+    expect(listKnownTags(sql, 50, { excludeAreas: ["frank-memory"] })).toEqual(["dr-chen", "lisinopril"]);
   });
 });

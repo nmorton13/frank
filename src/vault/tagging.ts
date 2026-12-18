@@ -25,12 +25,30 @@ export function clearMemoryTags(sql: SqlStorage, id: string) {
   deleteJob(sql, "tag", id);
 }
 
-/** Known tags in the vault, most frequently used first. */
-export function listKnownTags(sql: SqlStorage, limit = 200): string[] {
+/** Known tags in the vault, most frequently used first. Optionally excludes private and/or specified areas. */
+export function listKnownTags(
+  sql: SqlStorage,
+  limit = 200,
+  opts: { excludePrivate?: boolean; excludeAreas?: string[] } = {},
+): string[] {
+  const where = ["m.status IN ('active','proposed')"];
+  const args: unknown[] = [];
+  if (opts.excludePrivate) {
+    where.push(`(m.area IS NULL OR m.area NOT IN (SELECT name FROM areas WHERE private = 1))`);
+  }
+  if (opts.excludeAreas?.length) {
+    const excluded = new Set(opts.excludeAreas);
+    if (excluded.has("general")) where.push(`m.area IS NOT NULL`);
+    const named = [...excluded].filter((a) => a !== "general");
+    if (named.length) {
+      where.push(`(m.area IS NULL OR m.area NOT IN (${named.map(() => "?").join(",")}))`);
+      args.push(...named);
+    }
+  }
   return sql.exec(
     `SELECT mt.tag FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
-     WHERE m.status IN ('active','proposed') GROUP BY mt.tag ORDER BY COUNT(*) DESC, mt.tag LIMIT ?`,
-    limit,
+     WHERE ${where.join(" AND ")} GROUP BY mt.tag ORDER BY COUNT(*) DESC, mt.tag LIMIT ?`,
+    ...args, limit,
   ).toArray().map((r) => r.tag as string);
 }
 
@@ -39,15 +57,19 @@ export async function tagInBackground(sql: SqlStorage, env: Env): Promise<number
   const jobs = dueJobs(sql, "tag", TAG_JOB_BATCH);
   if (!jobs.length) return 0;
   const exclude = ownerTagBlocklist(env.OWNER_NAME);
-  const known = listKnownTags(sql, 60).filter((t) => !exclude.has(t));
+  const privateAreas = new Set(
+    sql.exec(`SELECT name FROM areas WHERE private = 1`).toArray().map((r) => r.name as string),
+  );
+  const known = listKnownTags(sql, 60, { excludePrivate: true }).filter((t) => !exclude.has(t));
   let tagged = 0;
   for (const j of jobs) {
     const id = j.target_id, hash = j.content_hash ?? "";
-    const m = sql.exec(`SELECT content, status, content_hash FROM memories WHERE id = ?`, id).toArray()[0];
+    const m = sql.exec(`SELECT content, status, content_hash, area FROM memories WHERE id = ?`, id).toArray()[0];
     if (!m || m.content_hash !== hash || (m.status !== "active" && m.status !== "proposed")) {
       deleteJob(sql, "tag", id);
       continue;
     }
+    const isPrivate = typeof m.area === "string" && privateAreas.has(m.area);
     try {
       const text = await runChat(env, "chat", {
         prompt: tagExtractPrompt(m.content as string, known, env.OWNER_NAME),
@@ -57,10 +79,13 @@ export async function tagInBackground(sql: SqlStorage, env: Env): Promise<number
       });
       const tags = parseTags(text, exclude);
       if (!tags) throw new Error("tag model gave no usable answer");
-      const cur = sql.exec(`SELECT content_hash, status FROM memories WHERE id = ?`, id).toArray()[0];
+      const cur = sql.exec(`SELECT content_hash, status, area FROM memories WHERE id = ?`, id).toArray()[0];
       if (cur && cur.content_hash === hash && (cur.status === "active" || cur.status === "proposed")) {
         writeMemoryTags(sql, id, tags);
-        for (const t of tags) if (!known.includes(t)) known.push(t);
+        const curPrivate = isPrivate || (typeof cur.area === "string" && privateAreas.has(cur.area));
+        if (!curPrivate) {
+          for (const t of tags) if (!known.includes(t)) known.push(t);
+        }
         tagged++;
       }
       deleteJob(sql, "tag", id, { contentHash: hash });
