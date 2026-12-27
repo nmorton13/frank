@@ -723,7 +723,7 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
   it("L3: blocks Tailscale/CGNAT, IPv6 ULA, IPv4-mapped IPv6, and non-allowlisted hosts on initial URL and redirects", async () => {
     const blocked = [
       "https://100.64.0.1/SKILL.md",
-      "https://100.120.99.106/SKILL.md",
+      "https://100.64.42.10/SKILL.md",
       "https://mac.tail1234.ts.net/SKILL.md",
       "https://[fd00::1]/SKILL.md",
       "https://[fc00::1]/SKILL.md",

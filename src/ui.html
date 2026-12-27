@@ -99,7 +99,7 @@
 
     <section>
       <h2>Active conflicts <span id="ccount" class="pill st-proposed">0</span></h2>
-      <p class="meta" style="margin-top:0">Active memories that Clef flagged as potentially contradicting an existing memory. Keep one (superseding the other) or dismiss if both are valid.</p>
+      <p class="meta" style="margin-top:0">Active memories that the conflict judge flagged as potentially contradicting an existing memory. Keep one (superseding the other) or dismiss if both are valid.</p>
       <div id="conflicts" class="muted">Loading…</div>
     </section>
 
@@ -111,7 +111,7 @@
 
     <section>
       <h2>Stale project memories <span id="scount" class="pill st-stale">0</span></h2>
-      <p class="meta" style="margin-top:0">Non-evergreen active <code>project</code> memories untouched for <span id="staledays-label">60</span>+ days. Confirm they are still current, mark evergreen so they never expire, edit, or delete outdated state.</p>
+      <p class="meta" style="margin-top:0">Non-evergreen active <code>project</code> memories untouched and uncorroborated for <span id="staledays-label">60</span>+ days. Confirm they are still current, mark evergreen so they never expire, edit, or delete outdated state.</p>
       <div id="stale" class="muted">Loading…</div>
     </section>
   </div>
@@ -121,11 +121,11 @@
     <section>
       <h2>Memories</h2>
       <div class="row">
-        <input id="q" placeholder="Search (hybrid recall)…" style="flex:1;min-width:220px">
+        <input id="q" placeholder="Search (4-arm recall)…" style="flex:1;min-width:220px">
         <select id="ftype"><option value="">all types</option></select>
         <select id="fstatus"><option value="">active+proposed</option><option>active</option><option>proposed</option><option>superseded</option><option>rejected</option></select>
         <select id="farea" title="With a search, matches in this area rank first; without one, only this area is listed"><option value="">all areas</option><option value="general">general</option></select>
-        <label class="row meta" title="Run agent-style recall (Clef relevance judging + full area / summary / general preferences)"><input type="checkbox" id="agentview"> Agent view</label>
+        <label class="row meta" title="Run agent-style recall (relevance judging + full area / summary / general preferences)"><input type="checkbox" id="agentview"> Agent view</label>
         <button class="p" data-action="search">Search</button>
       </div>
       <div id="recallmeta" style="margin-top:.5rem"></div>
@@ -1106,7 +1106,7 @@ async function addOne() {
 }
 async function bulk() {
   const r = await call("/bulk", "POST", { text: $("paste").value, source: $("psrc").value || "ui paste" });
-  if (r.ok) { $("pres").textContent = r.active + " added, " + (r.possible_conflicts ? r.possible_conflicts + " flagged as possible conflicts, " : r.needs_review + " sent to review (similar to existing), ") + r.near_duplicates + " near-duplicates skipped, " + r.duplicates + " exact duplicates, " + r.excluded + " excluded, " + r.secrets_skipped + " secret-like skipped" + (r.dedupe_warning || r.warning ? " (" + (r.dedupe_warning || r.warning) + ")" : ""); $("paste").value = ""; refresh(); }
+  if (r.ok) { $("pres").textContent = r.active + " added, " + (r.corroborated ? r.corroborated + " corroborated, " : "") + (r.possible_conflicts ? r.possible_conflicts + " flagged as possible conflicts, " : r.needs_review + " sent to review (similar to existing), ") + r.near_duplicates + " near-duplicates, " + r.duplicates + " exact duplicates, " + r.excluded + " excluded, " + r.secrets_skipped + " secret-like skipped" + (r.dedupe_warning || r.warning ? " (" + (r.dedupe_warning || r.warning) + ")" : ""); $("paste").value = ""; refresh(); }
 }
 async function loadDefaultGuide() {
   const d = await call("/guide/default");

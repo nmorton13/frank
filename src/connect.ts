@@ -66,14 +66,14 @@ Do this once per app, and again whenever {owner} asks you to rerun the import. I
 1. **Inspect** what your app actually exposes. Don't claim access to hidden memory or other chats, and don't scan conversation transcripts.
 2. **Propose one import**: name the source, give accurate counts, and show a short sample (3–5 items), plus anything you'll skip (secrets, credentials, transcripts, sensitive items).
 3. Wait for **one "go"** from {owner}.
-4. Call \`bulk_remember\` once (or in a few batches of at most 1,000 items each) with one standalone fact per item, a \`source\` naming your app, and \`source_date\` where known. Exact and near-duplicates of what's already in the vault, and anything {owner} has forgotten, are skipped automatically; possible conflicts are flagged for {owner}.
-5. **Read back**: report the active, needs-review or possible-conflict, near-duplicate, duplicate, and excluded counts and the batch id, then \`recall\` one or two items to confirm. Say "proposed" when that's the status.
+4. Call \`bulk_remember\` once (or in a few batches of at most 1,000 items each) with one standalone fact per item, a \`source\` naming your app, and \`source_date\` where known. Duplicates never create extra memories—in auto mode, eligible exact and near-duplicates also count as corroborating evidence for existing active memories (reversible if {owner} undoes the batch). Forgotten items are skipped automatically; possible conflicts are flagged for {owner}.
+5. **Read back**: report the active, corroborated, needs-review or possible-conflict, near-duplicate, duplicate, and excluded counts and the batch id, then \`recall\` one or two items to confirm. Say "proposed" when that's the status.
 
-**Reruns:** propose only items that are new or changed since the last import from your app. You don't need to check each one against the vault first: duplicates are skipped on import. If nothing is new, or nothing is accessible, report zero and stop.
+**Reruns:** propose only items that are new or changed since the last import from your app. You don't need to check each one against the vault first: duplicates are handled automatically on import. If nothing is new, or nothing is accessible, report zero and stop.
 
 ## 5. Optional: Claude Code SessionEnd hook
 
-For automatic session capture without MCP chatter, install the fail-open SessionEnd hook from the frank-memory repo:
+For automatic session capture without MCP chatter, install the fail-open SessionEnd hook from the frank-memory repo (opt-in: raw stripped session excerpts are kept temporarily for background digestion and expire after 60 days by default; they are not saved directly as durable memories):
 
 1. Set \`FM_URL\` to this vault's base URL and a Cloudflare Access service token (\`CF_ACCESS_CLIENT_ID\` / \`CF_ACCESS_CLIENT_SECRET\`) the same way \`scripts/doctor.sh\` / \`scripts/backup.sh\` use them.
 2. Ensure \`scripts/fm.mjs\` is executable (\`node scripts/fm.mjs doctor --json\` should return ok).

@@ -1,5 +1,5 @@
 // 4-arm retrieval (semantic, BM25 keyword, IDF-weighted tags, bi-temporal dates),
-// judged RRF shortlist selection, globally normalized strength-modulated fallback fusion,
+// judged RRF shortlist selection, fixed-weight strength-modulated fallback fusion,
 // hard after/before date filtering, MMR diversity, and area/general budget loading.
 import type { Env } from "../env";
 import {
@@ -751,7 +751,7 @@ export async function searchMemories(
     }
   }
 
-  // ---------- Non-Judged Fallback: Globally Normalized Strength-Modulated 4-Arm Fusion ----------
+  // ---------- Non-Judged Fallback: Fixed-Weight Strength-Modulated 4-Arm Fusion ----------
   const semanticSet = new Set(semantic);
   const semanticRank = new Map<string, number>(semantic.map((id, idx) => [id, idx + 1]));
   const strictKwIds = [...strictKeyword.keys()].filter(eligible);

@@ -8,8 +8,8 @@
  *   CF_ACCESS_CLIENT_SECRET Access service token secret
  *
  * Commands (all support --json: { ok, data?, error? }):
- *   fm recall <query> [...]
- *   fm remember <content> [--type fact] [--source …]
+ *   fm recall <query> [--type t] [--area a] [--limit n] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
+ *   fm remember <content> [--type fact] [--source …] [--source-date YYYY-MM-DD]
  *   fm session -            read stdin → POST /api/sessions
  *   fm doctor
  *

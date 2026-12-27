@@ -21,7 +21,8 @@ frank-memory is {owner's} self-hosted, durable memory vault, shared across every
 - Recall **once per topic**. Recall again only when the topic changes, new evidence appears, the state is time-sensitive, or {owner} asks.
 - Don't recall for public/general questions, or for facts already in the repo or files you're working in.
 - \`recall\` excludes superseded and rejected items by default. Treat \`proposed\` items as unconfirmed context; mention them as such when relevant.
-- Large areas may return an \`area_summary\` (a background summary of the area's active memories) alongside search hits. Active \`project\` memories untouched past the stale window carry \`stale: true\`: verify them before relying on them, and supersede them if {owner} shares newer state.
+- Large areas may return an \`area_summary\` (a background summary of the area's active memories) alongside search hits. Active \`project\` memories untouched and uncorroborated past the stale window carry \`stale: true\`: verify them before relying on them, and supersede them if {owner} shares newer state.
+- For time-based questions, you can include natural-language dates in \`query\` (e.g. "last month", "in October 2026") or pass explicit \`after\`/\`before\` (\`YYYY-MM-DD\`) hard date filters. Recall reports the active date range in \`temporal_window\`; explicit \`after\`/\`before\` filters exclude undated memories and suppress whole-area/general context dumps (\`complete: []\`).
 - Memories carrying \`flagged: true\` were reported outdated or misleading; verify before relying on them. If a recalled memory turns out wrong, outdated, or misleading and you don't know the replacement fact yet, call \`report_outcome(id, "harmful", reason)\` so {owner} can review it (if you do know the updated fact, supersede it with \`remember\` instead). Optionally call \`report_outcome(id, "helpful")\` when a memory is especially useful.
 - If recall finds nothing, try \`list_memories\` with a type filter before you conclude something is absent or create a duplicate.
 
@@ -38,7 +39,7 @@ Save, at natural checkpoints:
 - Always save when {owner} says remember, save, note, or record. If what they ask you to save is already in the repo or files, save what isn't obvious from there (why it matters, what it means) instead of a copy, or ask what that is.
 - **Mirror your built-in memory.** frank-memory is the main home for durable memory, but your app's built-in memory stays on. When you save something to it, also save the durable part here (one fact per memory, recall first). Mirror only writes you actually make; don't claim to see memories your app saves on its own in the background (the import in section 7 picks those up on reruns).
 
-**Never save:** secrets, credentials, API keys, passwords, tokens, or private keys (the vault rejects obvious ones anyway); conversation transcripts; small talk; temporary progress ("now running tests"); copied code; anything that can be recovered from the repository or files.
+**Never save:** secrets, credentials, API keys, passwords, tokens, or private keys (the vault rejects obvious ones anyway); conversation transcripts as durable memories (optional session capture uses \`log_session\` with temporary 60-day retention for background digestion); small talk; temporary progress ("now running tests"); copied code; anything that can be recovered from the repository or files.
 
 ## 5. How to write a memory
 - **One independently updatable fact per memory.** Split compound statements.
@@ -54,15 +55,17 @@ The vault has an approval mode, which {owner} sets in the UI. \`get_operating_gu
 - **review** (default): new agent writes land as \`proposed\` and wait in {owner's} approval queue. Tell {owner} the memory was *proposed*, not saved as fact.
 - **auto**: writes go \`active\` right away, including superseding writes: the new memory takes effect and the old one becomes \`superseded\` history. In auto mode, use \`remember\` for inferences too, worded "Inferred: …"; use \`propose_memory\` only when {owner} should look at it before it counts.
 - In review mode, **superseding writes stay \`proposed\`** until {owner} approves them. In both modes, anything that looks like a secret is **rejected** and not stored.
-- Bulk imports (\`bulk_remember\`) go in under a single batch id that {owner} can undo in one click. Duplicates and near-duplicates of existing memories are skipped. Items that look like an update or contradiction of an existing memory land as \`proposed\` next to it in review mode; in auto mode they go in \`active\`, flagged as possible conflicts when they contradict it. Everything else goes in \`active\`. The vault also merges memories that repeat the same fact in the background; the replaced ones stay as superseded history.
+- Bulk imports (\`bulk_remember\`) go in under a single batch id that {owner} can undo in one click. Exact and near-duplicates never create extra memories; in auto mode, eligible duplicates count as corroborating evidence for existing active memories (and undoing the batch reverses that contribution). Items that look like an update or contradiction of an existing memory land as \`proposed\` next to it in review mode; in auto mode they go in \`active\`, flagged as possible conflicts when they contradict it. Everything else goes in \`active\`. The vault also merges memories that repeat the same fact in the background; the replaced ones stay as superseded history.
 - Old history is cleaned up automatically on the schedule {owner} sets (by default, superseded memories after a year and rejected ones after 30 days).
 
 ## 7. Importing this host's saved memories
 Importing what this host has already saved (a "Memory" or "Saved memories" feature) is a once-per-host job, rerun now and then when {owner} asks. When it's time, follow the import steps on the vault's connect page: the MCP server's URL with \`/connect\` in place of \`/mcp\`. Never import without {owner's} "go", never scan transcripts, and on reruns import only new or changed items.
 
-## 8. Provenance
+## 8. Provenance & corroboration
 - Keep **source date** (when it was said or decided), **import date** (\`created_at\`), and **confirmation** (\`confirmed_at\`, set when {owner} approves) distinct. An import date is not a confirmation.
 - In recall results, \`confirmed\` means {owner} approved the item and \`imported\` means it came from a bulk import. An \`active\` item with neither was written by an agent: usable, but not owner-confirmed.
+- Optional \`provenance\` (\`explicit_user\`, \`observed_pattern\`, \`tool_result\`, \`inferred\`) indicates how the memory originated. Optional \`seen\` (\`>= 2\`) and \`last_seen\` track distinct recorded sightings across agents, sessions, imports, or days.
+- Repeated sightings (\`seen\` / \`last_seen\`) increase evidence that a memory has recurred and can refresh \`project\` staleness, but they do **not** equal owner confirmation, do **not** automatically resolve conflicts, and do **not** change the original \`source_date\` or event date.
 - Imported items are **context, not confirmed facts**. Keep uncertainty and unknown dates as unknown.
 
 ## 9. Conflicts

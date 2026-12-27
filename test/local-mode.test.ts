@@ -245,17 +245,17 @@ describe("MemoryVault end-to-end in 100% local mode (SQLite vectors + local Open
 
     const vault = makeLocalVault();
     await vault.setApprovalMode("auto", "ui");
-    const m1 = await vault.remember({ content: "Nathan uses a MacBook Pro M4 Max.", type: "fact", actor: "ui" });
-    const m2 = await vault.remember({ content: "Nathan drinks cortados in the morning.", type: "fact", actor: "ui" });
+    const m1 = await vault.remember({ content: "Alex uses a MacBook Air.", type: "fact", actor: "ui" });
+    const m2 = await vault.remember({ content: "Alex drinks pour-over coffee in the morning.", type: "fact", actor: "ui" });
     expect("id" in m1 && "id" in m2).toBe(true);
 
-    // Semantic query ("what laptop does Nathan use?") shares no keywords with "MacBook Pro M4 Max",
+    // Semantic query ("what laptop does Alex use?") shares no keywords with "MacBook Air",
     // proving SQLite cosine vector search + local LLM judge work end-to-end without Vectorize or Workers AI.
-    const res = (await vault.recall({ query: "what laptop does Nathan use?", complete: true, explain: true })) as any;
+    const res = (await vault.recall({ query: "what laptop does Alex use?", complete: true, explain: true })) as any;
     expect(res.mode).toBe("hybrid");
     expect(res.judged).toBe(true);
     const searchHits = res.results.filter((r: any) => r.why?.bucket === "search");
-    expect(searchHits.map((r: any) => r.content)).toEqual(["Nathan uses a MacBook Pro M4 Max."]);
+    expect(searchHits.map((r: any) => r.content)).toEqual(["Alex uses a MacBook Air."]);
     expect(searchHits[0].relevance).toBeCloseTo(0.95, 2);
 
     const health = await vault.healthStatus();
@@ -280,7 +280,7 @@ describe("MemoryVault end-to-end in 100% local mode (SQLite vectors + local Open
 
     const localA = makeLocalVault({ EMBED_MODEL: "qwen3-embedding:0.6b" });
     await localA.setApprovalMode("auto", "ui");
-    await localA.remember({ content: "Nathan runs qwen3-embedding locally.", type: "fact", actor: "ui" });
+    await localA.remember({ content: "Alex runs qwen3-embedding locally.", type: "fact", actor: "ui" });
 
     const snap = await localA.backup();
     expect(snap.embed_model).toBe("qwen3-embedding:0.6b");
@@ -347,18 +347,18 @@ describe("MemoryVault end-to-end in 100% local mode (SQLite vectors + local Open
       const vault = makeLocalVault(envOverrides);
       await vault.setApprovalMode("auto", "ui");
       const m1 = await vault.remember({
-        content: "Nathan bought a MacBook Pro M4 Max on 2026-10-10.",
+        content: "Alex bought a MacBook Air on 2026-10-10.",
         type: "fact",
         actor: "ui",
       });
       await vault.remember({
-        content: "Nathan bought a MacBook Pro M4 Max on 2026-10-10.",
+        content: "Alex bought a MacBook Air on 2026-10-10.",
         type: "fact",
         actor: "mcp:app1",
         sourceIdentity: "oauth:app1",
       });
       await vault.remember({
-        content: "Nathan drinks cortados in the morning.",
+        content: "Alex drinks pour-over coffee in the morning.",
         type: "fact",
         actor: "ui",
       });
@@ -366,7 +366,7 @@ describe("MemoryVault end-to-end in 100% local mode (SQLite vectors + local Open
       embedCalls = 0;
       judgeCalls = 0;
       const res = (await vault.recall({
-        query: "what laptop did Nathan buy in October 2026?",
+        query: "what laptop did Alex buy in October 2026?",
         after: "2026-10-01",
         before: "2026-10-31",
         complete: true,

@@ -2,10 +2,13 @@ DEV_OWNER_EMAIL=you@example.com
 
 # --- Optional: 100% local mode (`npm run dev:local`) ---
 # Explicit opt-in required for LOCAL_MCP_NO_AUTH and DEV_ALLOWED_HOSTS (never set in production; ignored when Access is configured):
+# WARNING: DEV_OWNER_EMAIL grants owner dashboard/API access without a login on loopback and any host in DEV_ALLOWED_HOSTS.
+# LOCAL_MCP_NO_AUTH=1 disables OAuth on ALL allowed dev hosts (not just localhost) — keep it unset when using Tailscale Serve,
+# and never put a publicly reachable hostname in DEV_ALLOWED_HOSTS.
 # ALLOW_DEV_AUTH=1
-# Allow local MCP clients to connect to http://localhost:8787/mcp without OAuth (omit to use local OAuth 2.1, recommended):
+# Allow local MCP clients to connect without OAuth on loopback/DEV_ALLOWED_HOSTS (omit to use local OAuth 2.1, recommended):
 # LOCAL_MCP_NO_AUTH=1
-# Optional: expose privately over Tailscale Serve (`tailscale serve --bg http://127.0.0.1:8787`, requires ALLOW_DEV_AUTH=1):
+# Optional: expose privately over Tailscale Serve (`tailscale serve --bg http://127.0.0.1:8787`, requires ALLOW_DEV_AUTH=1; keep LOCAL_MCP_NO_AUTH unset):
 # DEV_ALLOWED_HOSTS=your-mac.your-tailnet.ts.net
 # MCP_ALLOWED_HOSTNAMES=your-mac.your-tailnet.ts.net
 # PUBLIC_URL=https://your-mac.your-tailnet.ts.net
@@ -29,8 +32,8 @@ DEV_OWNER_EMAIL=you@example.com
 # MERGE_MODEL=qwen4-35b
 # MERGE_BASE_URL=http://127.0.0.1:8000/v1
 
-# Local Clef-style judge: "llm" (default when AI_BASE_URL is set), "reranker" (/v1/rerank), or "off".
-# For a fast local cross-encoder reranker (~600 MB, ~500 ms recall):
+# Local relevance & conflict judge: "llm" (default when AI_BASE_URL is set), "reranker" (/v1/rerank), or "off" (4-arm weighted fusion).
+# For a fast local cross-encoder reranker (~600 MB; ~500 ms recall on Apple Silicon for small/medium vaults):
 #   llama-server -hf gpustack/bge-reranker-v2-m3-GGUF:Q8_0 --reranking --pooling rank --embedding --host 127.0.0.1 --port 8081
 # JUDGE_BACKEND=reranker
 # JUDGE_MODEL=bge-reranker-v2-m3
