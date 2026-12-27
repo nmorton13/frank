@@ -270,7 +270,7 @@
         <label>Session dumps <input id="r_session_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Staged candidates <input id="r_staged_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Project staleness <input id="r_project_stale_days" type="number" min="0" max="3650" style="width:6em"> days</label>
-        <label>Timezone <input id="r_timezone" placeholder="UTC (e.g. America/Chicago)" style="width:15em"></label>
+        <label>Timezone <select id="r_timezone" style="max-width:19em"><option value="">UTC (default)</option></select></label>
         <button class="p" data-action="save-retention">Save</button><button data-action="cleanup-now">Clean up now</button>
       </div>
       <div id="lastclean" class="meta" style="margin-top:.4rem"></div>
@@ -422,6 +422,47 @@ function render(el, rows, mode) {
 }
 
 const RETENTION_KEYS = ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"];
+const FALLBACK_TIMEZONES = [
+  "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "America/Los_Angeles",
+  "America/Anchorage", "Pacific/Honolulu", "America/Toronto", "America/Vancouver", "America/Sao_Paulo",
+  "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Amsterdam", "Europe/Madrid", "Europe/Rome",
+  "Asia/Dubai", "Asia/Kolkata", "Asia/Singapore", "Asia/Tokyo", "Asia/Seoul", "Australia/Sydney", "Pacific/Auckland",
+];
+let timezoneOptionsLoaded = false;
+
+function populateTimezones(selected) {
+  const sel = $("r_timezone");
+  if (!sel) return;
+  if (!timezoneOptionsLoaded) {
+    timezoneOptionsLoaded = true;
+    let detected = "";
+    try { detected = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+    let zones = [];
+    try {
+      zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : FALLBACK_TIMEZONES;
+    } catch { zones = FALLBACK_TIMEZONES; }
+    sel.innerHTML = "";
+    sel.add(new Option("UTC (default)", ""));
+    if (detected && detected !== "UTC") {
+      const grp = document.createElement("optgroup");
+      grp.label = "Browser timezone";
+      grp.appendChild(new Option(detected + " (detected)", detected));
+      sel.appendChild(grp);
+    }
+    const allGrp = document.createElement("optgroup");
+    allGrp.label = "All timezones";
+    for (const tz of zones) {
+      if (!tz || tz === "UTC" || tz === detected) continue;
+      allGrp.appendChild(new Option(tz, tz));
+    }
+    sel.appendChild(allGrp);
+  }
+  const val = selected || "";
+  if (val && ![...sel.options].some((o) => o.value === val)) {
+    sel.add(new Option(val, val), 1);
+  }
+  sel.value = val;
+}
 
 async function loadSettings() {
   const s = await call("/settings");
@@ -429,7 +470,7 @@ async function loadSettings() {
   for (const k of RETENTION_KEYS) $("r_" + k).value = s.retention[k];
   projectStaleDays = Number(s.project_stale_days ?? 60);
   $("r_project_stale_days").value = projectStaleDays;
-  if ($("r_timezone")) $("r_timezone").value = s.timezone || "";
+  populateTimezones(s.timezone || "");
   if ($("staledays-label")) $("staledays-label").textContent = projectStaleDays > 0 ? String(projectStaleDays) : "off (0)";
   const c = s.last_cleanup;
   $("lastclean").textContent = c ? "Last cleanup " + fmt(c.at) + ": removed " + c.superseded + " replaced, " + c.rejected + " rejected, " + c.audit + " log entries" +

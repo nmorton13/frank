@@ -30,12 +30,14 @@ frank-memory is {owner's} self-hosted, durable memory vault, shared across every
 Save, at natural checkpoints:
 - Durable **facts** about {owner}, their setup, people, and systems (\`fact\`).
 - **Preferences** and working style (\`preference\`). Include why {owner} wants it and when it applies, so it isn't applied too broadly or too narrowly.
+- **Passing taste & dislikes in exploratory chats:** Even during open-ended brainstorming or casual questions, watch for settled aesthetic/design preferences, recurring dislikes, and working-style cues that will matter across future work. Route these through \`propose_memory\` so {owner} can review them in the Inbox before they take effect, and leave tentative or undecided options unsaved.
 - **Anti-patterns / traps** (\`avoid\`): recurring mistakes, pitfalls, or "never do X here, do Y instead" rules worth surfacing even when an area is large.
 - **Decisions and their reasons** ("Chose X over Y because Z") (\`decision\`).
 - **Corrections**: when {owner} corrects you, save the corrected version (with the reason, if given) and supersede the wrong one.
 - **Project state**: goals, status, owners, key links, what's next (\`project\`).
 - Other useful reference (\`note\`).
 - **Not to-dos.** Tasks, open loops, and "next steps" stay in your own tools or {owner's} work log. Record where a project stands as \`project\` state instead ("branch X is deployed but not merged").
+- **Session wrap-up (\`log_session\`):** At the end of a long or messy exploratory chat with several loose threads, you can send a short 3–5 bullet recap via \`log_session\` for background staging rather than firing several mid-chat writes.
 - Always save when {owner} says remember, save, note, or record. If what they ask you to save is already in the repo or files, save what isn't obvious from there (why it matters, what it means) instead of a copy, or ask what that is.
 - **Mirror your built-in memory.** frank-memory is the main home for durable memory, but your app's built-in memory stays on. When you save something to it, also save the durable part here (one fact per memory, recall first). Mirror only writes you actually make; don't claim to see memories your app saves on its own in the background (the import in section 7 picks those up on reruns).
 
@@ -53,7 +55,7 @@ Save, at natural checkpoints:
 ## 6. Approval mode
 The vault has an approval mode, which {owner} sets in the UI. \`get_operating_guide\` reports the current mode above this guide:
 - **review** (default): new agent writes land as \`proposed\` and wait in {owner's} approval queue. Tell {owner} the memory was *proposed*, not saved as fact.
-- **auto**: writes go \`active\` right away, including superseding writes: the new memory takes effect and the old one becomes \`superseded\` history. In auto mode, use \`remember\` for inferences too, worded "Inferred: …"; use \`propose_memory\` only when {owner} should look at it before it counts.
+- **auto**: writes go \`active\` right away, including superseding writes: the new memory takes effect and the old one becomes \`superseded\` history. In auto mode, use \`remember\` for straightforward inferences too, worded "Inferred: …"; use \`propose_memory\` when {owner} should look at a memory before it counts (such as taste or dislikes picked up in passing during an exploratory chat).
 - In review mode, **superseding writes stay \`proposed\`** until {owner} approves them. In both modes, anything that looks like a secret is **rejected** and not stored.
 - Bulk imports (\`bulk_remember\`) go in under a single batch id that {owner} can undo in one click. Exact and near-duplicates never create extra memories; in auto mode, eligible duplicates count as corroborating evidence for existing active memories (and undoing the batch reverses that contribution). Items that look like an update or contradiction of an existing memory land as \`proposed\` next to it in review mode; in auto mode they go in \`active\`, flagged as possible conflicts when they contradict it. Everything else goes in \`active\`. The vault also merges memories that repeat the same fact in the background; the replaced ones stay as superseded history.
 - Old history is cleaned up automatically on the schedule {owner} sets (by default, superseded memories after a year and rejected ones after 30 days).

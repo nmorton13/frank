@@ -37,7 +37,7 @@ Use frank-memory (MCP server at ${mcp}) as my durable shared memory and skills v
 - Once per session, before starting non-trivial work (including general tasks where a skill may apply) or before writing to memory, call get_operating_guide and follow it—it also lists my approved skills.
 - Before starting a task that matches one of my skills (or if I name a skill or slash-style trigger), call get_skill(slug) and follow it before proceeding; call get_skill() with no slug if unsure which skills exist.
 - Call recall before answering questions that depend on personal or project context (once per topic); if it finds nothing, check list_memories before saying something is absent or creating a duplicate.
-- Save durable facts, decisions and their reasons, corrections, preferences, and project state: one standalone fact per memory, with the correct type and source. Recall before writing and supersede instead of duplicating.
+- Save durable facts, decisions and their reasons, corrections, preferences (including durable taste or dislikes revealed in passing), and project state: one standalone fact per memory, with the correct type and source. Recall before writing and supersede instead of duplicating.
 - Keep your built-in memory on, but treat frank-memory as the main home for durable memory: when you save something to built-in memory, also save its durable part to frank-memory.
 - Built-in memory does not replace frank-memory. For any question about me, my work, or my projects, call recall even if built-in memory already seems to have the answer, and combine both.
 - Never save secrets, credentials, transcripts, small talk, temporary progress, copied code, or anything recoverable from the repository.
