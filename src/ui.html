@@ -270,6 +270,7 @@
         <label>Session dumps <input id="r_session_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Staged candidates <input id="r_staged_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Project staleness <input id="r_project_stale_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Timezone <input id="r_timezone" placeholder="UTC (e.g. America/Chicago)" style="width:15em"></label>
         <button class="p" data-action="save-retention">Save</button><button data-action="cleanup-now">Clean up now</button>
       </div>
       <div id="lastclean" class="meta" style="margin-top:.4rem"></div>
@@ -327,16 +328,24 @@ function showTab(name) {
 }
 
 function isStale(m) {
-  return projectStaleDays > 0 && !m.evergreen && m.type === "project" && m.status === "active" && m.updated_at && (Date.now() - Date.parse(m.updated_at)) > projectStaleDays * 86400000;
+  if (!(projectStaleDays > 0 && !m.evergreen && m.type === "project" && m.status === "active" && m.updated_at)) return false;
+  const upd = Date.parse(m.updated_at);
+  if (!Number.isFinite(upd)) return false;
+  const seen = m.last_seen_at ? Date.parse(m.last_seen_at) : NaN;
+  const freshest = Number.isFinite(seen) ? Math.max(upd, seen) : upd;
+  return (Date.now() - freshest) > projectStaleDays * 86400000;
 }
 function isFlagged(m) {
   return Number(m.harmful_count || 0) > 0 && Number(m.harmful_count || 0) * 4 > Number(m.helpful_count || 0);
 }
 
 function memHtml(m, mode) {
+  const evLabel = m.event_start ? ("event " + esc(m.event_end && m.event_end !== m.event_start ? (m.event_start + ".." + m.event_end) : m.event_start)) : "";
   const meta = [m.source && ("source: " + esc(m.source)), m.source_date && ("source date: " + esc(m.source_date)),
+    evLabel,
     m.provenance && ("provenance: " + esc(m.provenance)),
-    m.seen_count != null && ("seen " + Number(m.seen_count)),
+    Number(m.seen_count) >= 2 && ("seen " + Number(m.seen_count)),
+    m.last_seen_at && ("last seen " + fmt(m.last_seen_at)),
     "added " + fmt(m.created_at), m.updated_at !== m.created_at && ("updated " + fmt(m.updated_at)),
     m.confirmed_at && ("confirmed " + fmt(m.confirmed_at)), m.batch_id && ("batch " + esc(m.batch_id)),
     m.supersedes && ("supersedes " + esc(m.supersedes)),
@@ -374,10 +383,12 @@ function memHtml(m, mode) {
     const w = m.why;
     const parts = [
       '<span class="pill area">' + esc(w.bucket) + '</span>',
-      w.relevance != null ? '<span class="pill">clef ' + Number(w.relevance).toFixed(3) + '</span>' : '',
+      w.relevance != null ? '<span class="pill">judge ' + Number(w.relevance).toFixed(3) + '</span>' : '',
+      w.rrf != null ? '<span class="pill">rrf ' + Number(w.rrf).toFixed(3) + '</span>' : '',
       w.similarity != null ? '<span class="pill">sim ' + Number(w.similarity).toFixed(3) + '</span>' : '',
       w.keyword != null ? '<span class="pill">kw ' + Number(w.keyword).toFixed(2) + '</span>' : '',
       w.harmful_penalty ? '<span class="pill st-rejected">penalty −' + Number(w.harmful_penalty).toFixed(2) + '</span>' : '',
+      w.corroboration_boost ? '<span class="pill">seen +' + Number(w.corroboration_boost).toFixed(3) + '</span>' : '',
       w.mmr ? '<span class="pill">MMR</span>' : '',
       '<span class="meta">~' + Number(w.est_tokens || 0) + ' tok</span>',
     ].filter(Boolean).join(" ");
@@ -418,6 +429,7 @@ async function loadSettings() {
   for (const k of RETENTION_KEYS) $("r_" + k).value = s.retention[k];
   projectStaleDays = Number(s.project_stale_days ?? 60);
   $("r_project_stale_days").value = projectStaleDays;
+  if ($("r_timezone")) $("r_timezone").value = s.timezone || "";
   if ($("staledays-label")) $("staledays-label").textContent = projectStaleDays > 0 ? String(projectStaleDays) : "off (0)";
   const c = s.last_cleanup;
   $("lastclean").textContent = c ? "Last cleanup " + fmt(c.at) + ": removed " + c.superseded + " replaced, " + c.rejected + " rejected, " + c.audit + " log entries" +
@@ -472,9 +484,12 @@ async function loadList() {
     $("pager").innerHTML = "";
     if (agent) {
       const approxTokens = r.total_est_tokens ?? Math.round(JSON.stringify(r).length / 4);
+      const tw = r.temporal_window;
+      const twLabel = tw ? ((tw.start || "…") + ".." + (tw.end || "…") + " (" + tw.mode + (tw.padded ? ", ±1d" : "") + ")") : "";
       let info = '<div class="row"><span class="pill">mode: ' + esc(r.mode) + '</span>' +
-        (r.judged ? '<span class="pill area">Clef judged</span>' : '<span class="pill st-superseded">scoring fallback</span>') +
+        (r.judged ? '<span class="pill area">Relevance judged</span>' : '<span class="pill st-superseded">4-arm fusion</span>') +
         (r.area ? '<span class="pill area">area: ' + esc(r.area) + '</span>' : '') +
+        (twLabel ? '<span class="pill">window: ' + esc(twLabel) + '</span>' : '') +
         (r.complete && r.complete.length ? '<span class="pill">complete: ' + esc(r.complete.join(", ")) + '</span>' : '') +
         (r.partial && r.partial.length ? '<span class="pill st-proposed">partial: ' + esc(r.partial.join("; ")) + '</span>' : '') +
         '<span class="meta">~' + approxTokens + ' packed tokens · ' + r.results.length + ' memories</span></div>';
@@ -516,8 +531,8 @@ async function toggleHistory(id, btn) {
 
 async function loadBatches() {
   const b = await call("/batches");
-  $("batches").innerHTML = b.length ? b.map((x) => '<div class="row mem"><span style="flex:1">' + esc(x.id) + ' · ' + esc(x.source || "") + ' · ' + x.added + ' added, ' + x.remaining + ' remaining · ' + fmt(x.created_at) + (x.undone_at ? ' · undone' : '') + '</span>' +
-    (x.remaining > 0 ? '<button class="d sm" data-action="undo-batch" data-arg="' + esc(x.id) + '">Undo batch</button>' : '') + '</div>').join("") : "No imports yet.";
+  $("batches").innerHTML = b.length ? b.map((x) => '<div class="row mem"><span style="flex:1">' + esc(x.id) + ' · ' + esc(x.source || "") + ' · ' + x.added + ' added, ' + x.remaining + ' remaining' + (x.corroborated ? ', ' + x.corroborated + ' corroborated' : '') + ' · ' + fmt(x.created_at) + (x.undone_at ? ' · undone' : '') + '</span>' +
+    (!x.undone_at && (x.remaining > 0 || (x.corroborated || 0) > 0) ? '<button class="d sm" data-action="undo-batch" data-arg="' + esc(x.id) + '">Undo batch</button>' : '') + '</div>').join("") : "No imports yet.";
 }
 
 async function loadExclusions() {
@@ -1073,7 +1088,7 @@ async function deleteSkill(id) {
 async function act(id, a, replace) { const r = await call("/memories/" + encodeURIComponent(id) + "/" + a + (replace ? "?supersede_similar=1" : ""), "POST"); if (r.ok) toast(replace ? "Approved; old memory superseded" : a + "d"); refresh(); }
 async function del(id) { if (confirm("Delete this memory?")) { await call("/memories/" + encodeURIComponent(id), "DELETE"); refresh(); } }
 async function forget(id) { if (confirm("Forget permanently and block re-import?")) { await call("/memories/" + encodeURIComponent(id) + "/forget", "POST"); refresh(); } }
-async function undo(id) { if (confirm("Remove every memory from this batch?")) { const r = await call("/batches/" + encodeURIComponent(id) + "/undo", "POST"); if (r.ok) toast("Removed " + r.removed + (r.restored ? ", restored " + r.restored + " it had replaced" : "")); refresh(); } }
+async function undo(id) { if (confirm("Remove every memory from this batch?")) { const r = await call("/batches/" + encodeURIComponent(id) + "/undo", "POST"); if (r.ok) toast("Removed " + r.removed + (r.restored ? ", restored " + r.restored + " it had replaced" : "") + (r.corroborations_reversed ? ", reversed " + r.corroborations_reversed + " corroboration(s)" : "")); refresh(); } }
 function edit(id, card) {
   const m = cache[id], el = (card || document.querySelector('#tab-' + activeTab + ' [data-id="' + CSS.escape(id) + '"]'))?.querySelector(".c");
   if (!m || !el) return;
@@ -1102,7 +1117,7 @@ async function loadDefaultGuide() {
 async function saveGuide() { const r = await call("/guide", "PUT", { content: $("guide").value }); if (r.ok) { toast("Guide v" + r.version); $("gdiff").style.display = "none"; loadGuide(); } }
 async function saveRetention() {
   const retention = {}; for (const k of RETENTION_KEYS) retention[k] = $("r_" + k).value;
-  const r = await call("/settings", "PUT", { retention, project_stale_days: $("r_project_stale_days").value });
+  const r = await call("/settings", "PUT", { retention, project_stale_days: $("r_project_stale_days").value, timezone: $("r_timezone") ? $("r_timezone").value.trim() : "" });
   if (r.ok) { toast("Settings saved"); loadSettings(); loadInbox(); }
 }
 async function cleanupNow() {

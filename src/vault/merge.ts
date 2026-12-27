@@ -3,10 +3,11 @@ import type { Env } from "../env";
 import {
   AI_TIMEOUT_MS, cleanMerged, CLEF_MIN_CONFLICT, contentHash, cosine, isNothingMissing, isYes,
   looksLikeSecret, lostDetails, MAX_CONTENT_LEN, MERGE_MIN_SIM, mergeCheckPrompt, mergePrompt,
-  sameFactPrompt,
+  sameFactPrompt, strongerProvenance, unionEventBounds,
 } from "../helpers";
 import { runChat } from "./ai";
-import { labelArea } from "./areas";
+import { labelArea, markAreaSummaryDirty } from "./areas";
+import { BumpedEvidence, reverseMergeEvidence, unionEvidence } from "./corroboration";
 import { deferJob, deleteJob, dueJobs, enqueueHashJob, enqueueIndexJobs, failJob, hasJob } from "./jobs";
 import { judgeConflicts } from "./recall";
 import { clearMemoryTags, queueTag } from "./tagging";
@@ -23,20 +24,22 @@ export interface MergeDeps {
   indexNow: (ids: string[]) => Promise<{ indexed?: number; index_pending?: number; warning?: string }>;
 }
 
+const MERGE_COLS = `id, content, type, area, source_date, created_at, updated_at, supersedes, content_hash, embedded_hash, embedding, provenance, seen_count, last_seen_at, event_start, event_end`;
+
 export function queueMerge(sql: SqlStorage, id: string) {
   const row = sql.exec(`SELECT content_hash FROM memories WHERE id = ? AND status = 'active'`, id).toArray()[0];
   if (row) enqueueHashJob(sql, "merge", id, row.content_hash as string, false);
 }
 
 function mergeRow(sql: SqlStorage, id: string): MergeRow | null {
-  return (sql.exec(`SELECT id, content, type, area, source_date, created_at, supersedes, content_hash, embedded_hash, embedding
+  return (sql.exec(`SELECT ${MERGE_COLS}
     FROM memories WHERE id = ? AND status = 'active' AND ${UNTOUCHED}`, id).toArray()[0] as unknown as MergeRow) ?? null;
 }
 
 function closestRepeat(sql: SqlStorage, m: MergeRow): MergeRow | null {
   const vec = new Float32Array(m.embedding!);
   let best: { row: MergeRow; sim: number } | null = null;
-  for (const r of sql.exec(`SELECT id, content, type, area, source_date, created_at, supersedes, content_hash, embedded_hash, embedding
+  for (const r of sql.exec(`SELECT ${MERGE_COLS}
       FROM memories WHERE status = 'active' AND type = ? AND area IS ? AND id != ? AND embedding IS NOT NULL AND embedded_hash = content_hash
       AND ${UNTOUCHED} AND id NOT IN (SELECT target_id FROM jobs WHERE kind = 'area')`, m.type, m.area, m.id)) {
     const sim = cosine(vec, new Float32Array(r.embedding as ArrayBuffer));
@@ -67,25 +70,63 @@ async function askMerge(deps: MergeDeps, a: MergeRow, b: MergeRow): Promise<stri
 
 function applyMerge(deps: MergeDeps, a: MergeRow, b: MergeRow, content: string, hash: string, run: string): string[] {
   const { sql } = deps;
+  const winProv = strongerProvenance(a.provenance, b.provenance);
+  const bounds = unionEventBounds(a, b);
   const kept = content === a.content ? a : content === b.content ? b : null;
   if (kept) {
     const other = kept === a ? b : a;
-    if (!kept.supersedes) sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, other.id, kept.id);
+    const keptPrev: {
+      prev_provenance: string | null; prev_supersedes: string | null;
+      prev_event_start: string | null; prev_event_end: string | null;
+      post_content_hash: string; post_source_date: string | null; post_type: string;
+      bumped_evidence?: BumpedEvidence[];
+    } = {
+      prev_provenance: kept.provenance ?? null,
+      prev_supersedes: kept.supersedes ?? null,
+      prev_event_start: kept.event_start ?? null,
+      prev_event_end: kept.event_end ?? null,
+      post_content_hash: kept.content_hash,
+      post_source_date: kept.source_date ?? null,
+      post_type: kept.type,
+    };
+    sql.exec(
+      `UPDATE memories SET supersedes = COALESCE(supersedes, ?), provenance = ?, event_start = ?, event_end = ? WHERE id = ?`,
+      other.id, winProv, bounds.event_start, bounds.event_end, kept.id,
+    );
     deps.markSuperseded(other.id, kept.id, "system");
-    audit(sql, "merge", kept.id, "system", { run, into: kept.id, from: [other.id], kept: true });
+    // Record audit row first so newly added corroboration rows carry origin_merge_id = mergeAuditId.
+    audit(sql, "merge", kept.id, "system", { run, into: kept.id, from: [other.id], kept: true, kept_prev: keptPrev });
+    const mergeAuditId = Number(sql.exec(`SELECT last_insert_rowid() AS id`).one().id);
+    const mergedEv = unionEvidence(sql, kept.id, [other.id], { originMergeId: mergeAuditId });
+    if (mergedEv.bumped.length) {
+      sql.exec(
+        `UPDATE audit SET details = json_set(details, '$.kept_prev.bumped_evidence', json(?)) WHERE id = ?`,
+        JSON.stringify(mergedEv.bumped), mergeAuditId,
+      );
+    }
+    markAreaSummaryDirty(sql, kept.area);
     return [other.id];
   }
   if (findByHash(sql, hash) || isExcluded(sql, hash)) return [];
   const [older, newer] = a.created_at <= b.created_at ? [a, b] : [b, a];
   const id = newId(); const t = now();
   const sourceDate = [a.source_date, b.source_date].filter(Boolean).sort().pop() ?? null;
-  sql.exec(`INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at)
-    VALUES (?, ?, ?, 'active', ?, ?, ?, NULL, ?, NULL, ?, ?)`, id, content, a.type, older.id, `merged from ${older.id} and ${newer.id}`, hash, sourceDate, t, t);
+  sql.exec(
+    `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, provenance, seen_count, last_seen_at, event_start, event_end)
+     VALUES (?, ?, ?, 'active', ?, ?, ?, NULL, ?, NULL, ?, ?, ?, 1, NULL, ?, ?)`,
+    id, content, a.type, older.id, `merged from ${older.id} and ${newer.id}`, hash, sourceDate, t, t, winProv, bounds.event_start, bounds.event_end,
+  );
+  // Union distinct corroboration rows from both originals without inventing a synthetic extra count.
+  unionEvidence(sql, id, [older.id, newer.id]);
   deps.markSuperseded(older.id, id, "system");
   deps.markSuperseded(newer.id, id, "system");
   labelArea(sql, id, { run });
   queueTag(sql, id, hash);
-  audit(sql, "merge", id, "system", { run, into: id, from: [older.id, newer.id] });
+  audit(sql, "merge", id, "system", {
+    run, into: id, from: [older.id, newer.id],
+    post_content_hash: hash, post_source_date: sourceDate, post_type: a.type,
+  });
+  markAreaSummaryDirty(sql, a.area);
   enqueueIndexJobs(sql, [id]);
   queueMerge(sql, id);
   return [id, older.id, newer.id];
@@ -113,9 +154,16 @@ export async function mergeInBackground(deps: MergeDeps) {
     try {
       const content = await askMerge(deps, m, other);
       const mergedHash = content === null ? null : await contentHash(content);
+      // Re-read and revalidate both rows (hash, area, type, untouched) after async model call.
       const a = mergeRow(sql, m.id), b = mergeRow(sql, other.id);
-      if (content !== null && a?.content_hash === m.content_hash && b?.content_hash === other.content_hash)
+      if (
+        content !== null &&
+        a?.content_hash === m.content_hash && b?.content_hash === other.content_hash &&
+        a.area === m.area && b.area === other.area &&
+        a.type === m.type && b.type === other.type
+      ) {
         changed.push(...applyMerge(deps, a, b, content, mergedHash!, run));
+      }
       sql.exec(`INSERT OR IGNORE INTO merge_checked(pair, checked_at) VALUES (?, ?)`, pair, now());
       done();
     } catch (e) {
@@ -141,14 +189,80 @@ export async function undoMerge(deps: MergeDeps, mergeId: number, actor = "ui") 
   const { sql } = deps;
   const r = sql.exec(`SELECT details FROM audit WHERE id = ? AND action = 'merge'`, mergeId).toArray()[0];
   if (!r) return { ok: false, error: "merge not found" };
-  const d = JSON.parse(r.details as string) as { into: string; from: string[]; kept?: boolean; undone?: string };
+  const d = JSON.parse(r.details as string) as {
+    into: string; from: string[]; kept?: boolean; undone?: string;
+    post_content_hash?: string; post_source_date?: string | null; post_type?: string;
+    kept_prev?: {
+      prev_provenance?: string | null; prev_supersedes?: string | null;
+      prev_event_start?: string | null; prev_event_end?: string | null;
+      post_content_hash?: string; post_source_date?: string | null; post_type?: string;
+      bumped_evidence?: BumpedEvidence[];
+    };
+  };
   if (d.undone) return { ok: false, error: "this merge was already undone" };
-  if (getMemory(sql, d.into)?.status !== "active" || d.from.some((id) => getMemory(sql, id)?.status !== "superseded"))
+  const survivor = getMemory(sql, d.into);
+  if (survivor?.status !== "active" || d.from.some((id) => getMemory(sql, id)?.status !== "superseded"))
     return { ok: false, error: "these memories changed after the merge, so it can't be undone automatically" };
+  // Guard BOTH kept and synthetic merges against subsequent content/source_date/type edits, later merges, or replacements.
+  const expectedHash = d.kept ? d.kept_prev?.post_content_hash : d.post_content_hash;
+  if (expectedHash && survivor.content_hash !== expectedHash) {
+    return { ok: false, error: "this memory was edited after the merge, so it can't be undone automatically" };
+  }
+  const hasExpectedDate = d.kept
+    ? d.kept_prev?.post_source_date !== undefined
+    : d.post_source_date !== undefined;
+  const expectedDate = d.kept ? d.kept_prev?.post_source_date : d.post_source_date;
+  if (hasExpectedDate && (survivor.source_date ?? null) !== (expectedDate ?? null)) {
+    return { ok: false, error: "this memory's date was edited after the merge, so it can't be undone automatically" };
+  }
+  const expectedType = d.kept ? d.kept_prev?.post_type : d.post_type;
+  if (expectedType && survivor.type !== expectedType) {
+    return { ok: false, error: "this memory's type was edited after the merge, so it can't be undone automatically" };
+  }
+  const laterMerge = sql.exec(
+    `SELECT 1 FROM audit WHERE action = 'merge' AND id > ? AND json_extract(details, '$.undone') IS NULL
+     AND (json_extract(details, '$.into') = ? OR EXISTS (SELECT 1 FROM json_each(details, '$.from') WHERE value = ?)) LIMIT 1`,
+    mergeId, d.into, d.into,
+  ).toArray().length > 0;
+  if (laterMerge) {
+    return { ok: false, error: "this memory was merged again later; undo the newer merge first" };
+  }
+  const replacedBy = sql.exec(
+    `SELECT 1 FROM memories WHERE supersedes = ? AND status IN ('active', 'proposed') LIMIT 1`,
+    d.into,
+  ).toArray().length > 0;
+  if (replacedBy) {
+    return { ok: false, error: "this memory has a pending or active replacement, so the merge can't be undone automatically" };
+  }
   const t = now();
-  for (const id of d.from) sql.exec(`UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?`, t, id);
-  if (d.kept) sql.exec(`UPDATE memories SET supersedes = NULL WHERE id = ? AND supersedes IN (${d.from.map(() => "?").join(",")})`, d.into, ...d.from);
-  else { sql.exec(`DELETE FROM memories WHERE id = ?`, d.into); clearMemoryTags(sql, d.into); }
+  const dirtyAreas = new Set<string>();
+  if (survivor.area) dirtyAreas.add(survivor.area);
+  for (const id of d.from) {
+    const prev = getMemory(sql, id);
+    if (prev?.area) dirtyAreas.add(prev.area);
+    sql.exec(`UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?`, t, id);
+  }
+  if (d.kept) {
+    // Remove ONLY the corroborations introduced by this merge & restore any bumped overlapping timestamps.
+    reverseMergeEvidence(sql, d.into, mergeId, d.kept_prev?.bumped_evidence);
+    if (d.kept_prev) {
+      const clearSup = survivor.supersedes && d.from.includes(survivor.supersedes);
+      sql.exec(
+        `UPDATE memories SET provenance = ?, supersedes = ?, event_start = ?, event_end = ? WHERE id = ?`,
+        d.kept_prev.prev_provenance ?? null,
+        clearSup ? (d.kept_prev.prev_supersedes ?? null) : survivor.supersedes,
+        d.kept_prev.prev_event_start !== undefined ? d.kept_prev.prev_event_start : (survivor.event_start ?? null),
+        d.kept_prev.prev_event_end !== undefined ? d.kept_prev.prev_event_end : (survivor.event_end ?? null),
+        d.into,
+      );
+    } else {
+      sql.exec(`UPDATE memories SET supersedes = NULL WHERE id = ? AND supersedes IN (${d.from.map(() => "?").join(",")})`, d.into, ...d.from);
+    }
+  } else {
+    sql.exec(`DELETE FROM memories WHERE id = ?`, d.into);
+    clearMemoryTags(sql, d.into);
+  }
+  for (const a of dirtyAreas) markAreaSummaryDirty(sql, a);
   deleteJob(sql, "merge", d.into);
   sql.exec(`UPDATE audit SET details = json_set(details, '$.undone', ?) WHERE id = ?`, t, mergeId);
   audit(sql, "merge_undo", d.into, actor, { merge: mergeId, restored: d.from });

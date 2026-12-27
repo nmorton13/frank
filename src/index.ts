@@ -2,8 +2,11 @@ import OAuthProvider, { GrantType, OAuthError } from "@cloudflare/workers-oauth-
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import type { Env } from "./env";
-import { localMcpNoAuth, resolveCaller, signInConfigured } from "./auth";
-import { fetchSkillUrl, fillOwner, intParam, isHttpUrl, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
+import { type Caller, localMcpNoAuth, resolveCaller, signInConfigured } from "./auth";
+import {
+  fetchSkillUrl, fillOwner, intParam, isHttpUrl, isValidTimezone, normalizeSkillSourceUrl, parseRetentionDays,
+  parseSkillMarkdown, RETENTION_KEYS, SKILL_STATUSES, validateDateFilter, type SkillStatus,
+} from "./helpers";
 import { connectInstructions } from "./connect";
 import { defaultGuide } from "./guide";
 import { buildMcpServer } from "./mcp";
@@ -66,11 +69,20 @@ function html(body: string, status = 200, extra?: HeadersInit) {
 }
 const SIGN_IN_PAGE = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>frank-memory</title><body style="font-family:system-ui;max-width:480px;margin:4rem auto;padding:0 1rem"><h2>frank-memory</h2><p>This vault signs in through Cloudflare Access, and this request didn't carry a valid Access identity. Open the vault at its Access-protected address and sign in there.</p>`;
 
-async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>, env: Env): Promise<Response> {
+async function api(
+  req: Request,
+  url: URL,
+  vault: DurableObjectStub<MemoryVault>,
+  env: Env,
+  caller: Caller,
+): Promise<Response> {
   const p = url.pathname.replace(/^\/api/, "");
   const m = req.method;
   const body = async () => (m === "GET" ? {} : ((await req.json().catch(() => ({}))) as any));
   const qp = url.searchParams;
+  const isOwnerUi = caller.kind === "owner";
+  const apiActor = isOwnerUi ? "ui" : "api:service";
+  const apiSourceId = isOwnerUi ? "ui" : `service:${caller.name}`;
   let r: RegExpMatchArray | null;
 
   if (p === "/health" && m === "GET") {
@@ -84,17 +96,44 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   if (p === "/settings" && m === "GET") return json(await vault.getSettings());
   if (p === "/settings" && m === "PUT") {
     const b = await body();
-    if (b.approval_mode !== undefined) {
-      const r = await vault.setApprovalMode(String(b.approval_mode), "ui");
-      if (!r.ok) return json(r);
+    // Atomic pre-validation: reject the entire request (HTTP 400) before applying any partial setting mutation.
+    if (b.approval_mode !== undefined && b.approval_mode !== "review" && b.approval_mode !== "auto") {
+      return json({ ok: false, error: "mode must be review or auto" }, 400);
     }
     if (b.retention !== undefined) {
-      const r = await vault.setRetention(b.retention && typeof b.retention === "object" ? b.retention : {}, "ui");
-      if (!r.ok) return json(r);
+      if (!b.retention || typeof b.retention !== "object" || Array.isArray(b.retention)) {
+        return json({ ok: false, error: "retention must be an object" }, 400);
+      }
+      for (const k of RETENTION_KEYS) {
+        if (b.retention[k] !== undefined && parseRetentionDays(b.retention[k]) === null) {
+          return json({ ok: false, error: `${k} must be a whole number of days from 0 to 3650 (0 = keep forever)` }, 400);
+        }
+      }
+    }
+    if (b.project_stale_days !== undefined && parseRetentionDays(b.project_stale_days) === null) {
+      return json({ ok: false, error: "project_stale_days must be a whole number of days from 0 to 3650 (0 = disabled)" }, 400);
+    }
+    if (b.timezone !== undefined) {
+      const clear = b.timezone === null || (typeof b.timezone === "string" && !b.timezone.trim());
+      if (!clear && !isValidTimezone(b.timezone)) {
+        return json({ ok: false, error: "timezone must be a valid IANA timezone (e.g. America/Chicago, UTC) or empty to reset" }, 400);
+      }
+    }
+    if (b.approval_mode !== undefined) {
+      const r = await vault.setApprovalMode(String(b.approval_mode), "ui");
+      if (!r.ok) return json(r, 400);
+    }
+    if (b.retention !== undefined) {
+      const r = await vault.setRetention(b.retention, "ui");
+      if (!r.ok) return json(r, 400);
     }
     if (b.project_stale_days !== undefined) {
       const r = await vault.setProjectStaleDays(b.project_stale_days, "ui");
-      if (!r.ok) return json(r);
+      if (!r.ok) return json(r, 400);
+    }
+    if (b.timezone !== undefined) {
+      const r = await vault.setTimezone(b.timezone, "ui");
+      if (!r.ok) return json(r, 400);
     }
     return json({ ok: true, ...(await vault.getSettings()) });
   }
@@ -111,19 +150,42 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
         flagged: qp.get("flagged") === "1" || undefined,
       },
       intParam(qp.get("limit"), 100, 1, 500), intParam(qp.get("offset"), 0, 0, 1_000_000)));
-  if (p === "/memories" && m === "POST") return json(await vault.remember({ ...(await body()), actor: "ui" }));
+  if (p === "/memories" && m === "POST") {
+    const b = await body();
+    // Strip untrusted internal privilege/identity overrides from request body; require strict boolean owner_requested.
+    const { content, type, source, status, supersedes, source_date, area } = b;
+    const owner_requested = typeof b.owner_requested === "boolean" ? b.owner_requested : undefined;
+    return json(await vault.remember({
+      content, type, source, status, supersedes, source_date, area, owner_requested,
+      actor: apiActor, sourceIdentity: apiSourceId, isOwnerUi, skipQualityGate: true,
+    }));
+  }
   if (p === "/sessions" && m === "GET") return json(await vault.listSessions(intParam(qp.get("limit"), 50, 1, 200)));
   if (p === "/sessions" && m === "POST") {
     const b = await body();
-    return json(await vault.logSession({ content: String(b.content ?? ""), source: typeof b.source === "string" ? b.source : undefined, actor: "ui" }));
+    return json(await vault.logSession({ content: String(b.content ?? ""), source: typeof b.source === "string" ? b.source : undefined, actor: apiActor }));
   }
   if (p === "/staged" && m === "GET") return json(await vault.listStaged(intParam(qp.get("limit"), 50, 1, 200)));
   if ((r = p.match(/^\/staged\/([\w-]+)\/promote$/)) && m === "POST") return json(await vault.promoteStagedCandidate(r[1], "ui"));
-  if (p === "/recall" && m === "GET")
-    return json(await vault.recall({ query: qp.get("q") ?? "", limit: intParam(qp.get("limit"), 20, 1, 50), type: qp.get("type") || undefined,
-      status: qp.get("status") || undefined, area: qp.get("area") || undefined, complete: qp.get("complete") === "1", explain: qp.get("explain") === "1" }));
+  if (p === "/recall" && m === "GET") {
+    const rawAfter = qp.has("after") ? qp.get("after") : undefined;
+    const rawBefore = qp.has("before") ? qp.get("before") : undefined;
+    const df = validateDateFilter(rawAfter, rawBefore);
+    if (!df.ok) return json({ ok: false, error: df.error }, 400);
+    return json(await vault.recall({
+      query: qp.get("q") ?? "",
+      limit: intParam(qp.get("limit"), 20, 1, 50),
+      type: qp.get("type") || undefined,
+      status: qp.get("status") || undefined,
+      area: qp.get("area") || undefined,
+      after: df.after,
+      before: df.before,
+      complete: qp.get("complete") === "1",
+      explain: qp.get("explain") === "1",
+    }));
+  }
   if ((r = p.match(/^\/memories\/([\w-]+)$/))) {
-    if (m === "PATCH") return json(await vault.updateMemory(r[1], await body(), "ui"));
+    if (m === "PATCH") return json(await vault.updateMemory(r[1], await body(), apiActor, { sourceIdentity: apiSourceId }));
     if (m === "DELETE") return json(await vault.deleteMemory(r[1], "ui"));
   }
   if ((r = p.match(/^\/memories\/([\w-]+)\/history$/)) && m === "GET") return json(await vault.getHistory(r[1]));
@@ -405,7 +467,7 @@ const mcpApiHandler = {
     if (revoked) return revokedResponse();
     const allowedHostnames = mcpAllowedHostnames(env);
     const client = policy.displayName || props.clientName;
-    return createMcpHandler(() => buildMcpServer(vault, { client, ownerName: env.OWNER_NAME, skills, policy }), {
+    return createMcpHandler(() => buildMcpServer(vault, { client, clientId: props.clientId, grantId, ownerName: env.OWNER_NAME, skills, policy }), {
       route: "/mcp",
       ...(allowedHostnames?.length ? { allowedHostnames } : {}),
     })(req, env, ctx);
@@ -454,7 +516,7 @@ const appHandler = {
       // CSRF hardening for browser callers: same-origin only for state-changing calls; browsers must send Origin.
       const origin = req.headers.get("origin");
       if (req.method !== "GET" && caller.kind === "owner" && origin !== url.origin) return json({ error: "bad origin" }, 403);
-      return api(req, url, vault, env);
+      return api(req, url, vault, env, caller);
     }
     if (url.pathname === "/" && req.method === "GET") {
       if (caller.kind !== "owner") return json({ error: "the dashboard is for signed-in people, not service tokens" }, 403);
@@ -510,7 +572,7 @@ export default {
       const vault = vaultStub(env);
       const skills = await vault.listActiveSkillSummaries();
       const allowedHostnames = mcpAllowedHostnames(env);
-      return createMcpHandler(() => buildMcpServer(vault, { client: "local-dev", ownerName: env.OWNER_NAME, skills }), {
+      return createMcpHandler(() => buildMcpServer(vault, { client: "local-dev", clientId: "local-dev", ownerName: env.OWNER_NAME, skills }), {
         route: "/mcp",
         ...(allowedHostnames?.length ? { allowedHostnames } : {}),
       })(req, env, ctx);

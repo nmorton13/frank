@@ -147,6 +147,48 @@ export type SessionProvenance = (typeof SESSION_PROVENANCES)[number];
 export const isSessionProvenance = (t: unknown): t is SessionProvenance =>
   typeof t === "string" && (SESSION_PROVENANCES as readonly string[]).includes(t);
 
+const PROVENANCE_RANK: Record<SessionProvenance, number> = {
+  explicit_user: 4,
+  observed_pattern: 3,
+  tool_result: 2,
+  inferred: 1,
+};
+
+/**
+ * Unambiguous provenance for direct writes:
+ * 1. Content starting with "Inferred:" always wins (even on UI/owner_requested writes).
+ * 2. Browser owner UI write or owner_requested: true -> "explicit_user".
+ * 3. Otherwise null (ordinary agent writes, bulk imports, service-token scripts).
+ */
+export function inferDirectProvenance(input: {
+  content: string;
+  isOwnerUi?: boolean;
+  ownerRequested?: boolean;
+}): SessionProvenance | null {
+  if (/^inferred:\s*/i.test(input.content.trim())) return "inferred";
+  if (input.isOwnerUi || input.ownerRequested === true) return "explicit_user";
+  return null;
+}
+
+/** Stronger of two provenance values (explicit_user > observed_pattern > tool_result > inferred). */
+export function strongerProvenance(a?: string | null, b?: string | null): SessionProvenance | null {
+  const va = isSessionProvenance(a) ? a : null;
+  const vb = isSessionProvenance(b) ? b : null;
+  if (va && vb) return PROVENANCE_RANK[va] >= PROVENANCE_RANK[vb] ? va : vb;
+  return va ?? vb;
+}
+
+/**
+ * Bounded logarithmic tie-breaker for corroborated memories (seen_count >= 2).
+ * Capped at 0.025 (strictly smaller than AREA_BONUS = 0.1 and never overrides relevance floors or harmful penalties).
+ */
+export const MAX_CORROBORATION_BOOST = 0.025;
+export function corroborationBoost(seenCount?: number | null): number {
+  const n = Math.floor(Number(seenCount ?? 1));
+  if (!Number.isFinite(n) || n < 2) return 0;
+  return Number(Math.min(MAX_CORROBORATION_BOOST, 0.01 * Math.log(n)).toFixed(4));
+}
+
 /** Checks the metadata stored next to a memory's content: too long, or looks like a secret. */
 export function metadataProblem(m: { source?: string | null; source_date?: string | null }): { kind: "invalid" | "secret"; error: string } | null {
   if (m.source && m.source.length > MAX_SOURCE_LEN) return { kind: "invalid", error: `source too long (max ${MAX_SOURCE_LEN} chars)` };
@@ -206,13 +248,16 @@ export function fillOwner(text: string, ownerName?: string): string {
 export const PROJECT_STALE_DAYS = 60;
 
 export function isStaleProject(
-  m: { type: string; status: string; updated_at?: string; evergreen?: number | boolean | null },
+  m: { type: string; status: string; updated_at?: string; last_seen_at?: string | null; evergreen?: number | boolean | null },
   nowMs = Date.now(),
   staleDays = PROJECT_STALE_DAYS,
 ): boolean {
   if (staleDays <= 0 || m.evergreen || m.type !== "project" || m.status !== "active" || !m.updated_at) return false;
-  const ts = Date.parse(m.updated_at);
-  return Number.isFinite(ts) && nowMs - ts > staleDays * 86_400_000;
+  const updTs = Date.parse(m.updated_at);
+  if (!Number.isFinite(updTs)) return false;
+  const seenTs = m.last_seen_at ? Date.parse(m.last_seen_at) : NaN;
+  const freshest = Number.isFinite(seenTs) ? Math.max(updTs, seenTs) : updTs;
+  return nowMs - freshest > staleDays * 86_400_000;
 }
 
 /** Asymmetric "trauma" check: harmful marks weigh 4x heavier than helpful marks. */
@@ -229,9 +274,10 @@ export function isFlaggedHarmful(m: { helpful_count?: number | null; harmful_cou
  */
 export function slimMemory(m: {
   id: string; content: string; type: string; status: string; source?: string | null; source_date?: string | null;
-  confirmed_at?: string | null; updated_at?: string; supersedes?: string | null; similar_to?: string | null; batch_id?: string | null;
+  confirmed_at?: string | null; updated_at?: string; last_seen_at?: string | null; supersedes?: string | null; similar_to?: string | null; batch_id?: string | null;
   similar_status?: string | null; score?: number; area?: string | null; tags?: string[] | string | null;
   evergreen?: number | boolean | null; helpful_count?: number | null; harmful_count?: number | null; flagged_reason?: string | null;
+  provenance?: string | null; seen_count?: number | null;
 }, opts?: { staleDays?: number }): Record<string, unknown> {
   const day = (s?: string | null) => (s ? s.slice(0, 10) : undefined);
   const out: Record<string, unknown> = { id: m.id, type: m.type, status: m.status, content: m.content };
@@ -240,6 +286,9 @@ export function slimMemory(m: {
   if (tags.length) out.tags = tags;
   if (m.source) out.source = m.source;
   if (m.source_date) out.source_date = m.source_date;
+  if (m.provenance) out.provenance = m.provenance;
+  if (typeof m.seen_count === "number" && m.seen_count >= 2) out.seen = m.seen_count;
+  if (m.last_seen_at) out.last_seen = day(m.last_seen_at);
   if (m.confirmed_at) out.confirmed = day(m.confirmed_at);
   if (m.batch_id) out.imported = true;
   if (m.updated_at) out.updated = day(m.updated_at);

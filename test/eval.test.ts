@@ -100,4 +100,94 @@ describe("synthetic retrieval eval (fake persona)", () => {
     expect(areaRecall.area).toBe("greenhouse-api");
     expect(areaRecall.results.some((m) => m.id === ids.sensor)).toBe(true);
   });
+
+  it("handles temporal queries, cross-area entity tags, topical/filtered unanswerables, and harmful-vs-corroborated near-ties", async () => {
+    const { h, ids } = await buildFixture();
+    // Seed a cross-area entity tag linking coffee-log and greenhouse-api
+    h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'rpi-zero')`).run(ids.sensor);
+    const crossArea = await h.vault.remember({
+      content: "Raspberry Pi Zero logs roast curves in the kitchen.",
+      type: "fact",
+      source: "cursor: repo coffee-log",
+      actor: "ui",
+    });
+    h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'rpi-zero')`).run(crossArea.id);
+
+    // Temporal event memory
+    const augEvent = await h.vault.remember({
+      content: "Jordan adopted a rescue greyhound named Comet on 2026-08-14.",
+      type: "fact",
+      source: "claude chat",
+      actor: "ui",
+    });
+
+    // Harmful vs corroborated near-tie (harmful penalty MUST outweigh corroboration boost!)
+    const goodDeploy = await h.vault.remember({
+      content: "Greenhouse firmware flashes over USB-C bootloader.",
+      type: "fact",
+      source: "cursor: repo greenhouse-api",
+      actor: "ui",
+    });
+    const badDeploy = await h.vault.remember({
+      content: "Greenhouse firmware flashes over serial UART cable.",
+      type: "fact",
+      source: "cursor: repo greenhouse-api",
+      actor: "ui",
+    });
+    // Corroborate badDeploy 4 times, then mark it harmful once
+    for (let i = 0; i < 4; i++) {
+      await h.vault.remember({
+        content: "Greenhouse firmware flashes over serial UART cable.",
+        type: "fact",
+        actor: `mcp:app${i}`,
+        sourceIdentity: `oauth:app${i}`,
+      });
+    }
+    await h.vault.reportOutcome(badDeploy.id!, "harmful", { reason: "Old board revision", actor: "ui" });
+
+    // Extend Clef mock for new eval cases
+    const origClef = h.state.clef!;
+    h.state.clef = (state, questions) => {
+      const q = (state.question as string).toLowerCase();
+      const mems = state.memories as Record<string, string>;
+      if (q.includes("comet") || (q.includes("august 2026") && !q.includes("sailboat")) || q.includes("dog") || q.includes("pet")) {
+        return Object.fromEntries(Object.entries(mems).map(([k, txt]) => [k, txt.toLowerCase().includes("greyhound") || txt.toLowerCase().includes("sqlite") ? 0.92 : 0.03]));
+      }
+      if (q.includes("rpi zero")) {
+        return Object.fromEntries(Object.entries(mems).map(([k, txt]) => [k, txt.toLowerCase().includes("raspberry pi") || txt.toLowerCase().includes("mqtt") ? 0.91 : 0.04]));
+      }
+      if (q.includes("firmware flashes")) {
+        return Object.fromEntries(Object.entries(mems).map(([k, txt]) => [k, txt.toLowerCase().includes("firmware flashes") ? 0.90 : 0.02]));
+      }
+      return origClef(state, questions);
+    };
+
+    // 1. Temporal query (NL + explicit filter)
+    const tNl = await h.vault.recall({ query: "What pet did Jordan adopt in August 2026?" });
+    expect(tNl.results[0]?.id).toBe(augEvent.id);
+
+    const tFilter = await h.vault.recall({ query: "What happened in August 2026?", after: "2026-08-01", before: "2026-08-31" });
+    expect(tFilter.results.some((m) => m.id === augEvent.id)).toBe(true);
+    expect(tFilter.results.some((m) => m.id === ids.db_new)).toBe(true);
+
+    // 2. Cross-area entity query via rare tag "rpi-zero"
+    const entity = await h.vault.recall({ query: "What runs on the rpi zero?" });
+    const entityIds = entity.results.map((m) => m.id);
+    expect(entityIds).toContain(crossArea.id);
+    expect(entityIds).toContain(ids.sensor);
+
+    // 3. Topical date-qualified unanswerable abstains when judged
+    const unansTopical = await h.vault.recall({ query: "What sailboat did Jordan buy in August 2026?", complete: true });
+    expect(unansTopical.results.filter((m) => "score" in m)).toEqual([]);
+
+    // 4. Hard-filtered unanswerable (no events in 2024)
+    const unansFiltered = await h.vault.recall({ query: "What happened?", after: "2024-01-01", before: "2024-12-31" });
+    expect(unansFiltered.results).toEqual([]);
+
+    // 5. Harmful-vs-corroborated near-tie: goodDeploy ranks above 5x-corroborated harmful badDeploy
+    const tie = await h.vault.recall({ query: "How does greenhouse firmware flashes work?" });
+    expect(tie.results[0]?.id).toBe(goodDeploy.id);
+    const badIdx = tie.results.findIndex((m) => m.id === badDeploy.id);
+    if (badIdx >= 0) expect(badIdx).toBeGreaterThan(0);
+  });
 });

@@ -40,7 +40,7 @@ function usage(msg) {
   out({
     ok: false,
     error: (msg ? msg + "\n" : "") +
-      "Usage: fm [--json] recall <query> | remember <content> [--type t] [--source s] | session - | doctor",
+      "Usage: fm [--json] recall <query> [--type t] [--area a] [--limit n] [--after YYYY-MM-DD] [--before YYYY-MM-DD] | remember <content> [--type t] [--source s] [--source-date d] | session - | doctor",
   }, 1);
 }
 
@@ -96,6 +96,16 @@ function flag(name) {
   return argv[i + 1];
 }
 
+function requiredFlagValue(name) {
+  const i = argv.indexOf(name);
+  if (i === -1) return undefined;
+  const v = argv[i + 1];
+  if (v === undefined || !v.trim() || v.startsWith("--")) {
+    usage(`${name} requires a YYYY-MM-DD value`);
+  }
+  return v.trim();
+}
+
 async function main() {
   const cmd = argv[0];
   if (!cmd) usage();
@@ -107,9 +117,11 @@ async function main() {
   }
 
   if (cmd === "recall") {
+    const after = requiredFlagValue("--after");
+    const before = requiredFlagValue("--before");
     let query = "";
     for (let i = 1; i < argv.length; i++) {
-      if (argv[i] === "--type" || argv[i] === "--limit" || argv[i] === "--area") { i++; continue; }
+      if (argv[i] === "--type" || argv[i] === "--limit" || argv[i] === "--area" || argv[i] === "--after" || argv[i] === "--before") { i++; continue; }
       query += (query ? " " : "") + argv[i];
     }
     query = query.trim();
@@ -121,6 +133,8 @@ async function main() {
     if (type) params.set("type", type);
     if (limit) params.set("limit", limit);
     if (area) params.set("area", area);
+    if (after) params.set("after", after);
+    if (before) params.set("before", before);
     const r = await api("GET", "/api/recall?" + params.toString());
     if (!r.ok) out(r, 1);
     out({ ok: true, data: r.data });

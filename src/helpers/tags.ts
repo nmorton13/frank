@@ -94,3 +94,34 @@ export function parseTags(answer: string, exclude?: Set<string>): string[] | nul
 export function tagsNamedIn(text: string, knownTags: string[]): string[] {
   return knownTags.filter((tag) => tag.length >= 2 && matchesTerm(text, tag));
 }
+
+/**
+ * Bounded 1..3-gram candidate tag slugs from a natural-language query so rare entity tags
+ * outside the top-200 most frequent tags can still be looked up directly in `memory_tags`.
+ */
+export function queryTagCandidates(query: string, maxCandidates = 40): string[] {
+  const words = (query ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+(?:[._-][\p{L}\p{N}]+)*/gu) ?? [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const slug = normalizeTag(raw);
+    if (slug && !seen.has(slug)) {
+      seen.add(slug);
+      out.push(slug);
+    }
+  };
+  const cappedWords = words.slice(0, 24);
+  for (let i = 0; i < cappedWords.length && out.length < maxCandidates; i++) {
+    add(cappedWords[i]);
+    if (i + 1 < cappedWords.length && out.length < maxCandidates) {
+      add(`${cappedWords[i]}-${cappedWords[i + 1]}`);
+    }
+    if (i + 2 < cappedWords.length && out.length < maxCandidates) {
+      add(`${cappedWords[i]}-${cappedWords[i + 1]}-${cappedWords[i + 2]}`);
+    }
+  }
+  return out.slice(0, maxCandidates);
+}

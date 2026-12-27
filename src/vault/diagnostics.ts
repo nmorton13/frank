@@ -7,7 +7,7 @@ import { AREA_JOB_MAX_ATTEMPTS, audit, MERGE_JOB_MAX_ATTEMPTS, now, SESSION_DIGE
 /** Shared SQL WHERE predicates for content-debt counts and filtered listings. */
 export const CONFLICTS_SQL = `status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`;
 export const FLAGGED_SQL = `status IN ('active','proposed') AND harmful_count > 0 AND harmful_count * 4 > helpful_count`;
-export const STALE_PROJECT_SQL = `type = 'project' AND status = 'active' AND evergreen = 0 AND updated_at < ?`;
+export const STALE_PROJECT_SQL = `type = 'project' AND status = 'active' AND evergreen = 0 AND max(updated_at, coalesce(last_seen_at, '')) < ?`;
 export const EMBEDDING_DRIFT_SQL = `status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`;
 export const ELIGIBLE_AREA_SQL = `(SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`;
 

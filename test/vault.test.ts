@@ -1716,3 +1716,170 @@ describe("characterization: healthStatus, listBatches, export", () => {
     expect(r3.ok).toBe(false);
   });
 });
+
+describe("Slice B lifecycle: hard-filtered complete recall, event dates, rebuildIndex, and export", () => {
+  it("Must-Not-Skip #4: hard-filtered complete recall on a large area keeps judge ON, suppresses area_summary/context, and filters before LIMIT", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    await h.vault.createArea({ name: "rocket", private: false }, "ui");
+
+    // 23 out-of-window memories (2026-01) so the area is large (>20) and gets a living summary
+    let outId = "";
+    for (let i = 0; i < 23; i++) {
+      const r = await h.vault.remember({
+        content: `Rocket propulsion valve test ${i} completed in January 2026.`,
+        type: i < 3 ? "preference" : "fact",
+        area: "rocket",
+        source_date: `2026-01-${String((i % 20) + 1).padStart(2, "0")}`,
+        actor: "ui",
+      });
+      if (!outId) outId = r.id!;
+    }
+    // 2 in-window memories (2026-10)
+    const in1 = await h.vault.remember({
+      content: "Rocket propulsion valve test succeeded with titanium seal on 2026-10-05.",
+      type: "decision",
+      area: "rocket",
+      source_date: "2026-10-05",
+      actor: "ui",
+    });
+    const in2 = await h.vault.remember({
+      content: "Rocket propulsion valve calibration confirmed on 2026-10-12.",
+      type: "fact",
+      area: "rocket",
+      source_date: "2026-10-12",
+      actor: "ui",
+    });
+    // Mark living summary clean & fresh on rocket area
+    h.db.prepare(
+      `UPDATE areas SET summary = 'Rocket area living summary covering January tests.', summary_updated_at = '2026-10-13T00:00:00.000Z', summary_dirty = 0 WHERE name = 'rocket'`,
+    ).run();
+
+    let judgedInputs: string[] = [];
+    h.state.clef = (state) => {
+      const mems = state.memories as Record<string, string>;
+      judgedInputs = Object.values(mems);
+      return Object.fromEntries(Object.entries(mems).map(([k, txt]) => [k, txt.includes("valve") ? 0.92 : 0.05]));
+    };
+
+    // Unfiltered control: returns area_summary + context dump (complete non-empty)
+    const unfiltered = (await h.vault.recall({ query: "rocket propulsion valve", area: "rocket", complete: true })) as any;
+    expect(unfiltered.judged).toBe(true);
+    expect(unfiltered.area_summary).toBeDefined();
+    expect(unfiltered.complete.length).toBeGreaterThan(0);
+
+    // Hard-filtered: keeps judge ON, suppresses area_summary/complete/partial, returns ONLY in-window hits
+    judgedInputs = [];
+    const filtered = (await h.vault.recall({
+      query: "rocket propulsion valve",
+      area: "rocket",
+      complete: true,
+      after: "2026-10-01",
+      before: "2026-10-31",
+      explain: true,
+    })) as any;
+    expect(filtered.judged).toBe(true);
+    expect(filtered.complete).toEqual([]);
+    expect(filtered.area_summary).toBeUndefined();
+    expect(filtered.partial).toBeUndefined();
+    expect(filtered.results.map((m: any) => m.id).sort()).toEqual([in1.id, in2.id].sort());
+    // Out-of-window rows were filtered out BEFORE judging / LIMIT
+    expect(judgedInputs.every((t) => !t.includes("January 2026"))).toBe(true);
+    expect(filtered.results.some((m: any) => m.id === outId)).toBe(false);
+  });
+
+  it("manages event_start/event_end across insert, metadata edit, substantive edit, merge union, undo, and legacy backup restore", async () => {
+    const h = createVault({ approvalMode: "auto" });
+
+    // 1. Explicit source_date wins over content date
+    const m1 = await h.vault.remember({
+      content: "Signed lease mentioning 2026-05-01 move-in.",
+      type: "fact",
+      source_date: "2026-04-20",
+      actor: "ui",
+    });
+    expect(await h.vault.getMemory(m1.id!)).toMatchObject({ event_start: "2026-04-20", event_end: "2026-04-20" });
+
+    // 2. Non-imported undated decision falls back to created_at UTC day; undated fact stays null
+    const dec = await h.vault.remember({ content: "Decided to switch to pnpm workspaces.", type: "decision", actor: "ui" });
+    const fact = await h.vault.remember({ content: "Prefers black coffee.", type: "fact", actor: "ui" });
+    const decRow = await h.vault.getMemory(dec.id!);
+    expect(decRow?.event_start).toBe(decRow?.created_at.slice(0, 10));
+    expect(decRow?.event_end).toBe(decRow?.created_at.slice(0, 10));
+    expect((await h.vault.getMemory(fact.id!))?.event_start).toBeNull();
+
+    // 3. Corroborate m1, then metadata-only edit (source_date null -> recomputes from content; type edit preserves corroboration)
+    await h.vault.remember({
+      content: "Signed lease mentioning 2026-05-01 move-in.",
+      type: "fact",
+      actor: "mcp:app1",
+      sourceIdentity: "oauth:app1",
+    });
+    expect(h.evidenceOf(m1.id!).mem.seen_count).toBe(2);
+
+    await h.vault.updateMemory(m1.id!, { type: "decision" }, "ui");
+    expect(h.evidenceOf(m1.id!).mem.seen_count).toBe(2);
+    expect(await h.vault.getMemory(m1.id!)).toMatchObject({ event_start: "2026-04-20", event_end: "2026-04-20" });
+
+    // Updating source_date explicitly updates event bounds while preserving corroboration
+    await h.vault.updateMemory(m1.id!, { source_date: "2026-04-25" }, "ui");
+    expect(h.evidenceOf(m1.id!).mem.seen_count).toBe(2);
+    expect(await h.vault.getMemory(m1.id!)).toMatchObject({ event_start: "2026-04-25", event_end: "2026-04-25" });
+
+    // Substantive content edit resets corroboration and recomputes event dates from new content (clearing stale source_date if cleared)
+    await h.vault.updateMemory(m1.id!, { content: "Renewed lease on 2026-09-10 for another year.", source_date: null }, "ui");
+    expect(h.evidenceOf(m1.id!).mem.seen_count).toBe(1);
+    expect(await h.vault.getMemory(m1.id!)).toMatchObject({ event_start: "2026-09-10", event_end: "2026-09-10" });
+
+    // 4. Merge unions event_start/event_end and undoMerge restores original bounds (non-owner actor so merge is eligible)
+    const aText = "Trip to Denver booked for 2026-06-01.";
+    const bText = "Trip to Denver booked for 2026-06-01 returning 2026-06-08 with rental car.";
+    h.embedAs(bText, vectorNear(h.embeddingOf(aText), 0.92, "denver_merge"));
+    const ma = await h.vault.remember({ content: aText, type: "fact", source_date: "2026-06-01", actor: "mcp:claude" });
+    const mb = await h.vault.remember({ content: bText, type: "fact", source_date: "2026-06-08", actor: "mcp:claude" });
+    h.state.merge = (p) => {
+      if (p.startsWith("A personal memory vault sometimes")) return "Yes.";
+      if (p.startsWith("A personal memory vault wants")) return "NOTHING MISSING";
+      return "";
+    };
+    h.db.prepare(`DELETE FROM jobs WHERE kind IN ('area', 'tag')`).run();
+    h.db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'merge'`).run(new Date(0).toISOString());
+    await h.vault.alarm();
+    const merges = await h.vault.listMerges();
+    expect(merges).toHaveLength(1);
+    const kept = await h.vault.getMemory(mb.id!);
+    expect(kept).toMatchObject({ event_start: "2026-06-01", event_end: "2026-06-08" });
+
+    const undone = await h.vault.undoMerge(merges[0].id, "ui");
+    expect(undone.ok).toBe(true);
+    expect(await h.vault.getMemory(mb.id!)).toMatchObject({ event_start: "2026-06-08", event_end: "2026-06-08" });
+    expect(await h.vault.getMemory(ma.id!)).toMatchObject({ status: "active", event_start: "2026-06-01", event_end: "2026-06-01" });
+
+    // 5. Legacy pre-v23 backup (without event_start/event_end) backfills dates cleanly on restore
+    const snap = JSON.parse(JSON.stringify(await h.vault.backup()));
+    for (const row of snap.memories) {
+      delete row.event_start;
+      delete row.event_end;
+    }
+    const h2 = createVault({ approvalMode: "auto" });
+    expect((await h2.vault.restore(snap, { replace: true })).ok).toBe(true);
+    expect(await h2.vault.getMemory(m1.id!)).toMatchObject({ event_start: "2026-09-10", event_end: "2026-09-10" });
+    expect(await h2.vault.getMemory(fact.id!)).toMatchObject({ event_start: null, event_end: null });
+  });
+
+  it("rebuildIndex preserves corroboration ledger and exports omit internal source keys", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const m = await h.vault.remember({ content: "Sam runs WireGuard on port 51820.", type: "fact", actor: "ui" });
+    await h.vault.remember({ content: "Sam runs WireGuard on port 51820.", type: "fact", actor: "mcp:a", sourceIdentity: "oauth:a" });
+    expect(h.evidenceOf(m.id!).mem.seen_count).toBe(2);
+
+    await h.vault.rebuildIndex({ reembed: true });
+    expect(h.evidenceOf(m.id!).mem.seen_count).toBe(2);
+    expect(h.evidenceOf(m.id!).rows).toHaveLength(2);
+
+    const jsonExport = await h.vault.export("json");
+    expect(jsonExport).not.toContain("oauth:a");
+    expect(jsonExport).not.toContain("memory_corroborations");
+    const mdExport = await h.vault.export("md");
+    expect(mdExport).not.toContain("oauth:a");
+  });
+});

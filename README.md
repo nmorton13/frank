@@ -32,7 +32,7 @@ Frank sits in the middle as a single MCP server you own:
 - **Shared memory across every agent:** Recall and save durable facts, preferences, decisions, and project state from any MCP-compatible client.
 - **One home for your skills:** Curate `SKILL.md` playbooks once and share them across every agent via **Skills over MCP** (`skill://`), MCP Prompts, and `get_skill`.
 - **Private areas & per-app permissions:** Mark sensitive areas (like `health`) as **Private** so they stay invisible to cloud apps and only open up to the specific agents you choose.
-- **Automatic organization:** Hybrid semantic + keyword search with relevance judging, automatic area grouping, living area summaries, cross-area entity tags, and safe repeat merging.
+- **Automatic organization:** 4-arm retrieval (semantic + keyword + bi-temporal event dates + IDF-weighted entity tags) with relevance judging, optional `after`/`before` date filters, corroboration tracking across agents/sessions/imports, automatic area grouping, living area summaries, and safe repeat merging.
 - **Full ownership:** Review queue (or auto mode), undoable imports, secret rejection, and portable JSON backups you can move between Cloudflare and local mode anytime.
 
 ---

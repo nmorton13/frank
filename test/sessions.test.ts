@@ -223,4 +223,118 @@ describe("session learning vault", () => {
     await h.vault.forget({ query: "unicorn-banana", actor: "ui" });
     expect((await h.vault.listStaged()).staged).toHaveLength(0);
   });
+
+  it("corroborates exact active matches in the hash pass without embeddings, and drops unjudged near-dups safely", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const exactText = "Sam hosts Frank on Cloudflare Workers.";
+    const activeExact = await h.vault.remember({ content: exactText, type: "fact", actor: "ui", status: "active" });
+    const dbText = "Sam uses PostgreSQL for the billing service.";
+    const activeDb = await h.vault.remember({ content: dbText, type: "fact", actor: "ui", status: "active" });
+    const oppText = "Sam uses SQLite for the billing service.";
+    h.embedAs(oppText, vectorNear(h.embeddingOf(dbText), 0.95, "opp-db"));
+
+    // Missing conflict judge (clef = null): exact hash MUST corroborate; opposite near-dup MUST NOT corroborate!
+    h.state.clef = null;
+    h.state.digest = () => JSON.stringify([
+      { content: exactText, type: "fact", provenance: "explicit_user", score: 6 },
+      { content: oppText, type: "fact", provenance: "explicit_user", score: 6 },
+    ]);
+    await h.vault.logSession({ content: "recap with exact and opposite", actor: "ui" });
+    for (let i = 0; i < 5; i++) {
+      h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+      h.makeSessionDigestJobsDue();
+      await h.vault.alarm();
+      if ((await h.vault.listSessions()).sessions.every((s: any) => s.status !== "pending")) break;
+    }
+
+    expect(h.evidenceOf(activeExact.id!).mem.seen_count).toBe(2);
+    expect(h.evidenceOf(activeDb.id!).mem.seen_count).toBe(1); // unjudged near-dup did NOT corroborate!
+    expect(h.evidenceOf(activeDb.id!).mem.last_seen_at).toBeNull();
+  });
+
+  it("excludes private areas from background session digestion and respects allow_corroboration = false", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    await h.vault.createArea({ name: "health", private: true }, "ui");
+    const priv = await h.vault.remember({ content: "Sam takes vitamin D every morning.", type: "fact", area: "health", actor: "ui", status: "active" });
+    const pub = await h.vault.remember({ content: "Sam uses Neovim daily.", type: "fact", actor: "ui", status: "active" });
+
+    // Session with allowCorroboration: false (e.g. propose_only or review mode) must not corroborate public active memory
+    h.state.digest = () => JSON.stringify([
+      { content: "Sam takes vitamin D every morning.", type: "fact", provenance: "explicit_user", score: 5 },
+      { content: "Sam uses Neovim daily.", type: "fact", provenance: "explicit_user", score: 5 },
+    ]);
+    await h.vault.logSession({ content: "recap from propose-only app", actor: "mcp:Restricted", allowCorroboration: false });
+    for (let i = 0; i < 5; i++) {
+      h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+      h.makeSessionDigestJobsDue();
+      await h.vault.alarm();
+      if ((await h.vault.listSessions()).sessions.every((s: any) => s.status !== "pending")) break;
+    }
+
+    expect(h.evidenceOf(priv.id!).mem.seen_count).toBe(1);
+    expect(h.evidenceOf(pub.id!).mem.seen_count).toBe(1);
+    // Private duplicate did NOT suppress staging (because private memories are invisible to background sessions)
+    expect((await h.vault.listStaged()).staged.some((s) => s.content.includes("vitamin D"))).toBe(true);
+  });
+
+  it("keeps staged evidence trail, avoids double-counting within one session, and forgets historical evidence snippets", async () => {
+    const h = createVault({ approvalMode: "review" });
+    const wording1 = "Sam likes espresso with oat milk and secret-oat-token.";
+    const wording2 = "Sam prefers espresso with oat milk.";
+    const base = h.embeddingOf(wording1);
+    h.embedAs(wording1, base);
+    h.embedAs(wording2, vectorNear(base, 0.90, "staged-ev"));
+
+    // Two similar candidates inside ONE session must stay at seen_count = 1 (not promote at 2!)
+    h.state.digest = () => JSON.stringify([
+      { content: wording1, type: "preference", provenance: "observed_pattern", score: 5 },
+      { content: wording2, type: "preference", provenance: "inferred", score: 5 },
+    ]);
+    await h.vault.logSession({ content: "recap single session", actor: "ui" });
+    for (let i = 0; i < 5; i++) {
+      h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+      h.makeSessionDigestJobsDue();
+      await h.vault.alarm();
+      if ((await h.vault.listSessions()).sessions.every((s: any) => s.status !== "pending")) break;
+    }
+
+    const staged = await h.vault.listStaged();
+    expect(staged.staged).toHaveLength(1);
+    expect(staged.staged[0].seen_count).toBe(1);
+    // Stronger provenance (observed_pattern) beat weaker incoming (inferred)
+    expect(staged.staged[0].content).toBe(wording1);
+    expect(staged.staged[0].evidence).toHaveLength(1);
+
+    // Phrase forget matching historical evidence snippet removes the staged row
+    await h.vault.forget({ query: "secret-oat-token", actor: "ui" });
+    expect((await h.vault.listStaged()).staged).toHaveLength(0);
+  });
+
+  it("Codex R2 #12: does not mix low-score explicit_user provenance with high-score inferred candidate in one session", async () => {
+    const h = createVault({ approvalMode: "review" });
+    const w1 = "Sam likes green tea in the afternoon.";
+    const w2 = "Sam prefers green tea every afternoon.";
+    const base = h.embeddingOf(w1);
+    h.embedAs(w1, base);
+    h.embedAs(w2, vectorNear(base, 0.90, "mix_prov"));
+
+    // First candidate: inferred score 8; second candidate: explicit_user score 4 -> MUST NOT promote on 1 session!
+    h.state.digest = () => JSON.stringify([
+      { content: w1, type: "preference", provenance: "inferred", score: 8 },
+      { content: w2, type: "preference", provenance: "explicit_user", score: 4 },
+    ]);
+    await h.vault.logSession({ content: "single session tea chat", actor: "ui" });
+    for (let i = 0; i < 5; i++) {
+      h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+      h.makeSessionDigestJobsDue();
+      await h.vault.alarm();
+      if ((await h.vault.listSessions()).sessions.every((s: any) => s.status !== "pending")) break;
+    }
+
+    const staged = await h.vault.listStaged();
+    expect(staged.staged).toHaveLength(1);
+    expect(staged.staged[0].provenance).toBe("explicit_user");
+    expect(staged.staged[0].score).toBe(4);
+    expect((await h.vault.listMemories({ status: "proposed" })).memories).toHaveLength(0);
+  });
 });

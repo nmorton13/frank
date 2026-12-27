@@ -1,25 +1,59 @@
-// Session capture, background digest, surprisal fast-track, staging, and promotion.
+// Session capture, background digest, surprisal fast-track, staging with evidence trails, and promotion.
 import type { Env } from "../env";
 import {
-  AI_TIMEOUT_MS, bestMatch, CLEF_MIN_CONFLICT, contentHash, cosine,
+  AI_TIMEOUT_MS, bestMatch, CLEF_MIN_CONFLICT, contentHash, cosine, isSessionProvenance,
   looksLikeSecret, MAX_CONTENT_LEN, MAX_SESSION_LEN, metadataProblem,
   parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, SESSION_STAGE_SIM,
-  sessionDigestPrompt, unitVector,
+  sessionDigestPrompt, strongerProvenance, unitVector,
 } from "../helpers";
 import { runChat } from "./ai";
+import { recordCorroboration, sessionSourceKey } from "./corroboration";
 import { embedTexts } from "./index-sync";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
+import { privateAreaNames } from "./policies";
 import { judgeConflicts } from "./recall";
 import { audit, findByHash, isExcluded, newId, now, SESSION_DIGEST_BATCH, SESSION_DIGEST_MAX_ATTEMPTS } from "./types";
+
+export interface StagedEvidenceEntry {
+  session_id: string;
+  snippet: string;
+  at: string;
+}
+
+const MAX_STAGED_EVIDENCE = 5;
+
+const PROV_ORDER: Record<string, number> = {
+  explicit_user: 4,
+  observed_pattern: 3,
+  tool_result: 2,
+  inferred: 1,
+};
+
+function provRank(p: string | null | undefined): number {
+  return p && p in PROV_ORDER ? PROV_ORDER[p] : 0;
+}
+
+function parseJsonArray<T>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? (v as T[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 export interface SessionDeps {
   sql: SqlStorage;
   env: Env;
   scheduleAlarm: () => Promise<void>;
+  /** Whether a session ingested with no explicit override may passively corroborate active memories. */
+  defaultAllowCorroboration?: () => boolean;
   /** Insert a proposed memory from session digest / fast-track (skips quality gate). */
   insertProposed: (input: {
     content: string; type: string; source?: string | null; similar_to?: string | null;
-    provenance?: string | null; seen_count?: number | null; actor: string;
+    provenance?: string | null; seen_count?: number | null; source_sessions?: string[]; actor: string;
   }) => Promise<{ ok: boolean; id?: string; error?: string; duplicate?: boolean }>;
 }
 
@@ -29,7 +63,7 @@ export function queueSessionDigest(sql: SqlStorage, sessionId: string, contentHa
 
 export async function logSession(
   deps: SessionDeps,
-  input: { content: string; source?: string; actor?: string },
+  input: { content: string; source?: string; actor?: string; allowCorroboration?: boolean },
 ): Promise<{ ok: boolean; session_id?: string; error?: string; status?: string }> {
   const actor = input.actor ?? "agent";
   const content = (input.content ?? "").trim();
@@ -48,79 +82,154 @@ export async function logSession(
   }
   if (meta) return { ok: false, error: meta.error };
 
+  const allowCorr = input.allowCorroboration !== undefined
+    ? (input.allowCorroboration ? 1 : 0)
+    : (deps.defaultAllowCorroboration?.() ? 1 : 0);
   const hash = await contentHash(content);
   const id = newId("sess");
   const t = now();
   deps.sql.exec(
-    `INSERT INTO sessions(id, content, source, content_hash, status, created_at, digested_at)
-     VALUES (?, ?, ?, ?, 'pending', ?, NULL)`,
-    id, content, input.source ?? null, hash, t,
+    `INSERT INTO sessions(id, content, source, content_hash, status, allow_corroboration, created_at, digested_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)`,
+    id, content, input.source ?? null, hash, allowCorr, t,
   );
   queueSessionDigest(deps.sql, id, hash);
-  audit(deps.sql, "log_session", null, actor, { session_id: id, chars: content.length });
+  audit(deps.sql, "log_session", null, actor, { session_id: id, chars: content.length, allow_corroboration: Boolean(allowCorr) });
   await deps.scheduleAlarm();
   return { ok: true, session_id: id };
 }
 
 export function listSessions(sql: SqlStorage, limit = 50) {
   return sql.exec(
-    `SELECT id, source, content_hash, status, created_at, digested_at, length(content) AS chars
+    `SELECT id, source, content_hash, status, allow_corroboration, created_at, digested_at, length(content) AS chars
      FROM sessions ORDER BY created_at DESC LIMIT ?`,
     Math.max(1, Math.min(limit, 200)),
   ).toArray();
 }
 
-export function listStaged(sql: SqlStorage, limit = 50) {
-  return sql.exec(
-    `SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, created_at, updated_at
-     FROM staged_candidates ORDER BY updated_at DESC LIMIT ?`,
-    Math.max(1, Math.min(limit, 200)),
-  ).toArray();
+export interface StagedCandidateRow {
+  id: string;
+  content: string;
+  type: string;
+  provenance: string;
+  score: number;
+  seen_count: number;
+  session_id: string | null;
+  content_hash: string;
+  evidence: StagedEvidenceEntry[];
+  seen_sessions: string[];
+  created_at: string;
+  updated_at: string;
 }
 
-type ActiveHit = { id: string; content: string; vec: Float32Array };
+export function listStaged(sql: SqlStorage, limit = 50): StagedCandidateRow[] {
+  return sql.exec(
+    `SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, evidence, seen_sessions, created_at, updated_at
+     FROM staged_candidates ORDER BY updated_at DESC LIMIT ?`,
+    Math.max(1, Math.min(limit, 200)),
+  ).toArray().map((r) => ({
+    id: r.id as string,
+    content: r.content as string,
+    type: r.type as string,
+    provenance: r.provenance as string,
+    score: Number(r.score),
+    seen_count: Number(r.seen_count),
+    session_id: (r.session_id as string | null) ?? null,
+    content_hash: r.content_hash as string,
+    evidence: parseJsonArray<StagedEvidenceEntry>(r.evidence),
+    seen_sessions: parseJsonArray<string>(r.seen_sessions),
+    created_at: r.created_at as string,
+    updated_at: r.updated_at as string,
+  }));
+}
 
+type ActiveHit = { id: string; content: string; content_hash: string; vec: Float32Array };
+
+/** Load embeddings for active NON-PRIVATE memories only so background digestion never couples to private areas. */
 function loadActiveEmbeddings(sql: SqlStorage): ActiveHit[] {
   const out: ActiveHit[] = [];
   for (const r of sql.exec(
-    `SELECT id, content, embedding FROM memories
-     WHERE status = 'active' AND embedding IS NOT NULL AND embedded_hash = content_hash`,
+    `SELECT id, content, content_hash, embedding FROM memories
+     WHERE status = 'active' AND embedding IS NOT NULL AND embedded_hash = content_hash
+       AND (area IS NULL OR area NOT IN (SELECT name FROM areas WHERE private = 1))`,
   )) {
     out.push({
       id: r.id as string,
       content: r.content as string,
+      content_hash: r.content_hash as string,
       vec: unitVector(new Float32Array(r.embedding as ArrayBuffer)),
     });
   }
   return out;
 }
 
+interface StagedMatch {
+  id: string;
+  content: string;
+  type: string;
+  provenance: string;
+  score: number;
+  seen_count: number;
+  session_id: string | null;
+  content_hash: string;
+  evidence: StagedEvidenceEntry[];
+  seen_sessions: string[];
+}
+
+function hydrateStagedMatch(r: Record<string, unknown>): StagedMatch {
+  const sid = (r.session_id as string | null) ?? null;
+  const sessions = parseJsonArray<string>(r.seen_sessions);
+  if (!sessions.length && sid) sessions.push(sid);
+  const evidence = parseJsonArray<StagedEvidenceEntry>(r.evidence);
+  return {
+    id: r.id as string,
+    content: r.content as string,
+    type: r.type as string,
+    provenance: r.provenance as string,
+    score: Number(r.score),
+    seen_count: Number(r.seen_count),
+    session_id: sid,
+    content_hash: r.content_hash as string,
+    evidence,
+    seen_sessions: sessions,
+  };
+}
+
 /** Match an existing staged row by exact content_hash, else by cosine ≥ SESSION_STAGE_SIM on stored embedding. */
-function findStagedMatch(
-  sql: SqlStorage,
-  hash: string,
-  unit: Float32Array | null,
-): { id: string; seen_count: number; score: number } | null {
+function findStagedMatch(sql: SqlStorage, hash: string, unit: Float32Array | null): StagedMatch | null {
   const byHash = sql.exec(
-    `SELECT id, seen_count, score FROM staged_candidates WHERE content_hash = ?`,
+    `SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, evidence, seen_sessions
+     FROM staged_candidates WHERE content_hash = ?`,
     hash,
   ).toArray()[0];
-  if (byHash) return { id: byHash.id as string, seen_count: Number(byHash.seen_count), score: Number(byHash.score) };
+  if (byHash) return hydrateStagedMatch(byHash);
   if (!unit) return null;
-  let best: { id: string; seen_count: number; score: number; sim: number } | null = null;
-  for (const r of sql.exec(`SELECT id, seen_count, score, embedding FROM staged_candidates WHERE embedding IS NOT NULL`)) {
+  let best: { row: Record<string, unknown>; sim: number } | null = null;
+  for (const r of sql.exec(
+    `SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, evidence, seen_sessions, embedding
+     FROM staged_candidates WHERE embedding IS NOT NULL`,
+  )) {
     const vec = unitVector(new Float32Array(r.embedding as ArrayBuffer));
     const sim = cosine(unit, vec);
     if (sim < SESSION_STAGE_SIM) continue;
-    if (!best || sim > best.sim) {
-      best = { id: r.id as string, seen_count: Number(r.seen_count), score: Number(r.score), sim };
-    }
+    if (!best || sim > best.sim) best = { row: r, sim };
   }
-  return best ? { id: best.id, seen_count: best.seen_count, score: best.score } : null;
+  return best ? hydrateStagedMatch(best.row) : null;
+}
+
+/** True when `memoryId` is still active, unchanged, and outside private areas (re-checked after async awaits). */
+function isStillEligibleNonPrivateActive(sql: SqlStorage, memoryId: string, expectedHash: string): boolean {
+  const cur = sql.exec(
+    `SELECT status, content_hash, area FROM memories WHERE id = ?`,
+    memoryId,
+  ).toArray()[0];
+  if (!cur || cur.status !== "active" || cur.content_hash !== expectedHash) return false;
+  if (cur.area && privateAreaNames(sql).includes(cur.area as string)) return false;
+  return true;
 }
 
 async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string | null, attempts: number) {
-  const row = deps.sql.exec(`SELECT id, content, content_hash, status FROM sessions WHERE id = ?`, sessionId).toArray()[0];
+  const row = deps.sql.exec(`SELECT id, content, content_hash, status, allow_corroboration FROM sessions WHERE id = ?`, sessionId).toArray()[0];
   if (!row) {
     deleteJob(deps.sql, "session_digest", sessionId);
     return;
@@ -129,6 +238,7 @@ async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string |
     deleteJob(deps.sql, "session_digest", sessionId, jobHash ? { contentHash: jobHash } : undefined);
     return;
   }
+  const allowCorr = Boolean(row.allow_corroboration);
   const text = row.content as string;
   let raw: string;
   try {
@@ -152,68 +262,139 @@ async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string |
 
   const candidates = parseDigestCandidates(raw);
   const kept: DigestCandidateWork[] = [];
+  const privAreas = privateAreaNames(deps.sql);
+  let dropped = 0, corroborated = 0, staged = 0, promoted = 0, fastTracked = 0;
+  const sessionKey = sessionSourceKey(sessionId);
+
   for (const c of candidates) {
     if (c.content.length > MAX_CONTENT_LEN) continue;
     if (looksLikeSecret(c.content)) continue;
     const hash = await contentHash(c.content);
     if (isExcluded(deps.sql, hash)) continue;
-    if (findByHash(deps.sql, hash)) continue;
+    // Visibility-aware exact lookup: private memories never suppress or corroborate from background sessions.
+    const existing = findByHash(deps.sql, hash, privAreas);
+    if (existing) {
+      if (existing.status === "active" && allowCorr) {
+        const cr = recordCorroboration(deps.sql, existing.id, sessionKey, "session", now());
+        if (cr.corroborated) corroborated++;
+        else dropped++;
+      } else {
+        dropped++;
+      }
+      continue;
+    }
     kept.push({ ...c, hash });
   }
 
   const vecs = kept.length ? await embedTexts(deps.env, kept.map((c) => c.content)) : null;
-  const pool = loadActiveEmbeddings(deps.sql);
-  let dropped = 0, staged = 0, promoted = 0, fastTracked = 0;
+  let pool = loadActiveEmbeddings(deps.sql);
 
   for (let i = 0; i < kept.length; i++) {
     const c = kept[i];
     let unit: Float32Array | null = null;
     if (vecs?.[i]) unit = unitVector(vecs[i]);
 
-    const match = unit && pool.length ? bestMatch(unit, pool) : null;
-    if (match && match.sim >= SESSION_CONFLICT_SIM) {
+    let match = unit && pool.length ? bestMatch(unit, pool) : null;
+    // Revalidate selected target BEFORE sending its content to the conflict judge: if a concurrent edit
+    // or move-to-private happened during an earlier candidate's await, refresh the non-private pool first.
+    if (match && match.sim >= SESSION_CONFLICT_SIM && !isStillEligibleNonPrivateActive(deps.sql, match.item.id, match.item.content_hash)) {
+      pool = loadActiveEmbeddings(deps.sql);
+      match = unit && pool.length ? bestMatch(unit, pool) : null;
+    }
+    if (match && match.sim >= SESSION_CONFLICT_SIM && isStillEligibleNonPrivateActive(deps.sql, match.item.id, match.item.content_hash)) {
       const conflict = await judgeConflicts(deps.env, [{ a: c.content, b: match.item.content }]);
-      if (conflict != null && conflict[0] >= CLEF_MIN_CONFLICT) {
-        const r = await deps.insertProposed({
-          content: c.content, type: c.type, source: `session:${sessionId}`,
-          similar_to: match.item.id, provenance: c.provenance, seen_count: 1, actor: "system:session_digest",
-        });
-        if (r.ok && r.id) {
-          fastTracked++;
-          audit(deps.sql, "session_fast_track", r.id, "system", { session_id: sessionId, similar_to: match.item.id, sim: Number(match.sim.toFixed(4)) });
+      // Revalidate after async conflict judge: an intervening edit, delete, or move to private invalidates the match.
+      if (isStillEligibleNonPrivateActive(deps.sql, match.item.id, match.item.content_hash)) {
+        if (conflict != null && conflict[0] >= CLEF_MIN_CONFLICT) {
+          const r = await deps.insertProposed({
+            content: c.content, type: c.type, source: `session:${sessionId}`,
+            similar_to: match.item.id, provenance: c.provenance, seen_count: 1,
+            source_sessions: [sessionId], actor: "system:session_digest",
+          });
+          if (r.ok && r.id && !r.duplicate) {
+            fastTracked++;
+            audit(deps.sql, "session_fast_track", r.id, "system", { session_id: sessionId, similar_to: match.item.id, sim: Number(match.sim.toFixed(4)) });
+          }
+          continue;
         }
-        continue;
-      }
-      if (match.sim >= SESSION_DROP_SIM) {
-        dropped++;
-        continue;
+        if (match.sim >= SESSION_DROP_SIM) {
+          // Corroborate near-dups ONLY on affirmative non-conflict judgment + allowCorroboration;
+          // when judge is unavailable (null), preserve safe drop-only behavior without boosting confidence.
+          if (allowCorr && conflict != null && conflict[0] < CLEF_MIN_CONFLICT) {
+            const cr = recordCorroboration(deps.sql, match.item.id, sessionKey, "session", now());
+            if (cr.corroborated) corroborated++;
+            else dropped++;
+          } else {
+            dropped++;
+          }
+          continue;
+        }
       }
     }
 
-    // Novel (or similar without contradiction) → stage / bump seen_count (hash or cosine ≥ SESSION_STAGE_SIM).
+    // Novel (or similar without contradiction) → stage / bump seen_count across distinct sessions.
     const emb = vecs?.[i] ? new Float32Array(vecs[i]).buffer : null;
     const existing = findStagedMatch(deps.sql, c.hash, unit);
     const t = now();
     if (existing) {
-      const seen = Number(existing.seen_count) + 1;
-      const score = Math.max(Number(existing.score), c.score);
-      deps.sql.exec(
-        `UPDATE staged_candidates SET seen_count = ?, score = ?, provenance = ?, type = ?, session_id = ?, updated_at = ?,
-         content = ?, content_hash = ?, embedding = COALESCE(?, embedding) WHERE id = ?`,
-        seen, score, c.provenance, c.type, sessionId, t, c.content, c.hash, emb, existing.id,
-      );
+      const seenSessions = [...existing.seen_sessions];
+      const evidence = [...existing.evidence];
+      const isNewSession = !seenSessions.includes(sessionId);
+      if (isNewSession) {
+        seenSessions.push(sessionId);
+        evidence.push({ session_id: sessionId, snippet: c.content.slice(0, 240), at: t });
+        while (evidence.length > MAX_STAGED_EVIDENCE) evidence.shift();
+      }
+      const seen = Math.max(existing.seen_count, seenSessions.length);
+      // Deterministic wording precedence: stronger provenance -> higher score -> incoming on exact tie.
+      // Keep the winning wording's OWN provenance and score together (never combine low-score explicit_user
+      // with high-score inferred from a different candidate in the same session!).
+      const inProvRank = provRank(c.provenance);
+      const curProvRank = provRank(existing.provenance);
+      let incomingWins = inProvRank > curProvRank || (inProvRank === curProvRank && c.score >= existing.score);
+      // Guard UNIQUE(content_hash) against colliding with a different staged row.
+      if (incomingWins && c.hash !== existing.content_hash) {
+        const collision = deps.sql.exec(
+          `SELECT id FROM staged_candidates WHERE content_hash = ? AND id != ? LIMIT 1`,
+          c.hash, existing.id,
+        ).toArray().length > 0;
+        if (collision) incomingWins = false;
+      }
+      const winProv = incomingWins ? c.provenance : existing.provenance;
+      const winScore = incomingWins ? c.score : existing.score;
+      if (incomingWins) {
+        // When wording changes, replace embedding directly (never COALESCE an obsolete vector onto new wording).
+        deps.sql.exec(
+          `UPDATE staged_candidates
+           SET seen_count = ?, score = ?, provenance = ?, type = ?, session_id = ?, updated_at = ?,
+               content = ?, content_hash = ?, embedding = ?, evidence = ?, seen_sessions = ?
+           WHERE id = ?`,
+          seen, winScore, winProv, c.type, sessionId, t, c.content, c.hash, emb,
+          JSON.stringify(evidence), JSON.stringify(seenSessions), existing.id,
+        );
+      } else {
+        deps.sql.exec(
+          `UPDATE staged_candidates
+           SET seen_count = ?, score = ?, provenance = ?, updated_at = ?, evidence = ?, seen_sessions = ?
+           WHERE id = ?`,
+          seen, winScore, winProv, t, JSON.stringify(evidence), JSON.stringify(seenSessions), existing.id,
+        );
+      }
       staged++;
-      const promote = (c.provenance === "explicit_user" && score >= 6) || seen >= 2;
+      const promote = (winProv === "explicit_user" && winScore >= 6) || seen >= 2;
       if (promote) {
         const r = await promoteStaged(deps, existing.id);
         if (r.ok) promoted++;
       }
     } else {
       const id = newId("stg");
+      const seenSessions = [sessionId];
+      const evidence: StagedEvidenceEntry[] = [{ session_id: sessionId, snippet: c.content.slice(0, 240), at: t }];
       deps.sql.exec(
-        `INSERT INTO staged_candidates(id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
-        id, c.content, c.type, c.provenance, c.score, sessionId, c.hash, emb, t, t,
+        `INSERT INTO staged_candidates(id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, evidence, seen_sessions, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+        id, c.content, c.type, c.provenance, c.score, sessionId, c.hash, emb,
+        JSON.stringify(evidence), JSON.stringify(seenSessions), t, t,
       );
       staged++;
       audit(deps.sql, "session_stage", null, "system", { staged_id: id, session_id: sessionId, provenance: c.provenance, score: c.score });
@@ -228,7 +409,7 @@ async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string |
   deps.sql.exec(`UPDATE sessions SET status = 'digested', digested_at = ? WHERE id = ?`, t, sessionId);
   deleteJob(deps.sql, "session_digest", sessionId, jobHash ? { contentHash: jobHash } : undefined);
   audit(deps.sql, "session_digest", null, "system", {
-    session_id: sessionId, candidates: candidates.length, dropped, staged, promoted, fast_tracked: fastTracked,
+    session_id: sessionId, candidates: candidates.length, dropped, corroborated, staged, promoted, fast_tracked: fastTracked,
   });
 }
 
@@ -245,7 +426,7 @@ export async function promoteStaged(
   stagedId: string,
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   const row = deps.sql.exec(
-    `SELECT id, content, type, provenance, score, seen_count, content_hash FROM staged_candidates WHERE id = ?`,
+    `SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, seen_sessions FROM staged_candidates WHERE id = ?`,
     stagedId,
   ).toArray()[0];
   if (!row) return { ok: false, error: "not found" };
@@ -253,22 +434,31 @@ export async function promoteStaged(
     deps.sql.exec(`DELETE FROM staged_candidates WHERE id = ?`, stagedId);
     return { ok: false, error: "excluded" };
   }
-  if (findByHash(deps.sql, row.content_hash as string)) {
+  const privAreas = privateAreaNames(deps.sql);
+  if (findByHash(deps.sql, row.content_hash as string, privAreas)) {
     deps.sql.exec(`DELETE FROM staged_candidates WHERE id = ?`, stagedId);
     return { ok: false, error: "duplicate" };
   }
+  const seenSessions = parseJsonArray<string>(row.seen_sessions);
+  if (!seenSessions.length && row.session_id) seenSessions.push(row.session_id as string);
+  const prov = isSessionProvenance(row.provenance) ? row.provenance : "inferred";
   const r = await deps.insertProposed({
     content: row.content as string,
     type: row.type as string,
     source: "session:staged",
-    provenance: row.provenance as string,
-    seen_count: Number(row.seen_count),
+    provenance: prov,
+    seen_count: Math.max(Number(row.seen_count), seenSessions.length || 1),
+    source_sessions: seenSessions,
     actor: "system:session_promote",
   });
   if (!r.ok || !r.id) return { ok: false, error: r.error ?? "insert failed" };
+  if (r.duplicate) {
+    deps.sql.exec(`DELETE FROM staged_candidates WHERE id = ?`, stagedId);
+    return { ok: false, error: "duplicate" };
+  }
   deps.sql.exec(`DELETE FROM staged_candidates WHERE id = ?`, stagedId);
   audit(deps.sql, "session_promote", r.id, "system", {
-    staged_id: stagedId, provenance: row.provenance, seen_count: Number(row.seen_count), score: Number(row.score),
+    staged_id: stagedId, provenance: prov, seen_count: Math.max(Number(row.seen_count), seenSessions.length || 1), score: Number(row.score),
   });
   return { ok: true, id: r.id };
 }

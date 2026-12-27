@@ -2,8 +2,8 @@ import { parseStoredTags, type MemoryStatus, type MemoryType } from "../helpers"
 
 export const EMBED_MODEL = "@cf/baai/bge-base-en-v1.5";
 export const EMBED_DIMS = 768;
-/** Settings that describe this instance's schedule rather than the vault, so backups leave them out. */
-export const LOCAL_SETTINGS = ["next_cleanup_at"];
+/** Settings that describe this instance's schedule/migrations rather than the vault, so backups leave them out. */
+export const LOCAL_SETTINGS = ["next_cleanup_at", "migration_v22_corroborations", "migration_v23_event_dates"];
 
 export interface Memory {
   id: string; content: string; type: MemoryType; status: MemoryStatus;
@@ -18,28 +18,41 @@ export interface Memory {
   helpful_count: number; harmful_count: number; flagged_reason: string | null; evergreen: number;
   /** Lightweight cross-area entity/topic tags (normalized kebab-case). */
   tags?: string[];
-  /** Session-digest provenance (null for ordinary writes). */
+  /** Epistemic provenance (session-digest or unambiguous direct write). */
   provenance?: string | null;
-  /** How often a staged candidate was seen before promotion (null for ordinary writes). */
+  /** Distinct corroborated sightings (cached aggregate of memory_corroborations). */
   seen_count?: number | null;
+  /** Most recent corroboration timestamp when seen_count >= 2 (never mutates updated_at). */
+  last_seen_at?: string | null;
+  /** Bi-temporal event date interval (YYYY-MM-DD, derived from source_date, content dates, or non-imported decision/project created_at). */
+  event_start?: string | null;
+  event_end?: string | null;
 }
+export type RecallMatchArm = "semantic" | "keyword" | "tag" | "temporal";
 export interface RecallWhy {
   bucket: "search" | "area" | "area_prefs" | "general" | "general_prefs";
-  matched?: ("semantic" | "keyword" | "tag")[];
+  matched?: RecallMatchArm[];
+  scoring_strategy?: "judged" | "fusion";
+  ranks?: { semantic?: number; keyword?: number; temporal?: number; tag?: number };
+  contributions?: { semantic?: number; keyword?: number; temporal?: number; tag?: number };
   similarity?: number;
   keyword?: number;
   relevance?: number;
+  rrf?: number;
   harmful_penalty?: number;
+  corroboration_boost?: number;
   mmr?: boolean;
   est_tokens: number;
 }
 export interface RecallHit extends Memory {
-  score: number; matched: ("semantic" | "keyword" | "tag")[]; similarity?: number; keyword?: number; relevance?: number;
-  harmful_penalty?: number; why?: RecallWhy;
+  score: number; matched: RecallMatchArm[]; similarity?: number; keyword?: number; relevance?: number;
+  rrf?: number; ranks?: { semantic?: number; keyword?: number; temporal?: number; tag?: number };
+  contributions?: { semantic?: number; keyword?: number; temporal?: number; tag?: number };
+  harmful_penalty?: number; corroboration_boost?: number; why?: RecallWhy;
 }
 export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; tag?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean; excludeAreas?: string[] }
 
-export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, provenance, seen_count, " +
+export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, provenance, seen_count, last_seen_at, event_start, event_end, " +
   "(SELECT s.content FROM memories s WHERE s.id = memories.similar_to) AS similar_content, " +
   "(SELECT s.status FROM memories s WHERE s.id = memories.similar_to) AS similar_status";
 
@@ -67,8 +80,10 @@ export const UNTOUCHED = `confirmed_at IS NULL AND coalesce(area_source, '') != 
   AND NOT EXISTS (SELECT 1 FROM audit u WHERE u.memory_id = memories.id AND u.action = 'update' AND u.actor = 'ui')`;
 
 export type MergeRow = {
-  id: string; content: string; type: string; area: string | null; source_date: string | null; created_at: string;
+  id: string; content: string; type: string; area: string | null; source_date: string | null; created_at: string; updated_at: string;
   supersedes: string | null; content_hash: string; embedded_hash: string | null; embedding: ArrayBuffer | null;
+  provenance: string | null; seen_count: number | null; last_seen_at: string | null;
+  event_start: string | null; event_end: string | null;
 };
 
 export const now = () => new Date().toISOString();
@@ -110,7 +125,11 @@ export function areaExclusionSql(excludeAreas: string[] | Set<string> | undefine
   const args: unknown[] = [];
   if (excluded.has("general")) parts.push(`${col} IS NOT NULL`);
   const named = [...excluded].filter((a) => a !== "general");
-  if (named.length) {
+  if (named.length > 8) {
+    // Use json_each(?) for large exclusion lists so bind parameter count stays O(1) under DO SQLite's 100-param cap.
+    parts.push(`(${col} IS NULL OR ${col} NOT IN (SELECT value FROM json_each(?)))`);
+    args.push(JSON.stringify(named));
+  } else if (named.length) {
     parts.push(`(${col} IS NULL OR ${col} NOT IN (${named.map(() => "?").join(",")}))`);
     args.push(...named);
   }
@@ -125,8 +144,8 @@ export function findByHash(sql: SqlStorage, hash: string, excludeAreas?: string[
     ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash, ...excl.args).toArray()[0]);
 }
 
-/** Strip supersedes / similar_to links pointing to memories in excluded areas so hidden IDs are never disclosed. */
-export function scrubHiddenLinks<T extends { supersedes?: string | null; similar_to?: string | null }>(
+/** Strip supersedes / similar_to links (and companion similar_content/similar_status) pointing to memories in excluded areas. */
+export function scrubHiddenLinks<T extends { supersedes?: string | null; similar_to?: string | null; similar_content?: string | null; similar_status?: string | null }>(
   sql: SqlStorage,
   rows: T[],
   excludeAreas?: string[],
@@ -141,16 +160,24 @@ export function scrubHiddenLinks<T extends { supersedes?: string | null; similar
   if (!refIds.size) return rows;
   const ids = [...refIds];
   const hiddenIds = new Set<string>();
-  const ph = ids.map(() => "?").join(",");
-  for (const row of sql.exec(`SELECT id, area FROM memories WHERE id IN (${ph})`, ...ids)) {
-    const a = (row.area as string | null) ?? null;
-    if (a === null ? excluded.has("general") : excluded.has(a)) hiddenIds.add(row.id as string);
+  // Chunk IN (...) lookups to stay well under Durable Object SQLite's 100-bind-parameter limit.
+  for (let i = 0; i < ids.length; i += 80) {
+    const batch = ids.slice(i, i + 80);
+    const ph = batch.map(() => "?").join(",");
+    for (const row of sql.exec(`SELECT id, area FROM memories WHERE id IN (${ph})`, ...batch)) {
+      const a = (row.area as string | null) ?? null;
+      if (a === null ? excluded.has("general") : excluded.has(a)) hiddenIds.add(row.id as string);
+    }
   }
   if (!hiddenIds.size) return rows;
   return rows.map((r) => {
     const hideSup = !!r.supersedes && hiddenIds.has(r.supersedes);
     const hideSim = !!r.similar_to && hiddenIds.has(r.similar_to);
     if (!hideSup && !hideSim) return r;
-    return { ...r, ...(hideSup ? { supersedes: null } : {}), ...(hideSim ? { similar_to: null } : {}) };
+    return {
+      ...r,
+      ...(hideSup ? { supersedes: null } : {}),
+      ...(hideSim ? { similar_to: null, similar_content: null, similar_status: null } : {}),
+    };
   });
 }

@@ -216,7 +216,13 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
       return { reached: reachedP, release: () => release() };
     },
     rows(where = "1=1", ...args: any[]) {
-      return db.prepare(`SELECT id, content, status, supersedes, similar_to, batch_id, updated_at, area FROM memories WHERE ${where}`).all(...args) as any[];
+      return db.prepare(`SELECT id, content, status, supersedes, similar_to, batch_id, updated_at, area, provenance, seen_count, last_seen_at FROM memories WHERE ${where}`).all(...args) as any[];
+    },
+    /** Inspect both the authoritative memory_corroborations ledger and cached aggregates on memories. */
+    evidenceOf(memoryId: string) {
+      const mem = db.prepare(`SELECT seen_count, last_seen_at, updated_at, provenance FROM memories WHERE id = ?`).get(memoryId) as any;
+      const rows = db.prepare(`SELECT source_key, source_kind, seen_at, origin_merge_id FROM memory_corroborations WHERE memory_id = ? ORDER BY source_key`).all(memoryId) as any[];
+      return { mem, rows, keys: rows.map((r) => r.source_key as string) };
     },
   };
 }

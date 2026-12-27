@@ -1,9 +1,9 @@
 // Lightweight cross-area entity tagging: background extraction via TAG_MODEL and memory_tags index management.
 import type { Env } from "../env";
-import { AI_TIMEOUT_MS, normalizeTagList, ownerTagBlocklist, parseTags, tagExtractPrompt } from "../helpers";
+import { AI_TIMEOUT_MS, normalizeTagList, ownerTagBlocklist, parseTags, queryTagCandidates, tagExtractPrompt, tagsNamedIn } from "../helpers";
 import { runChat } from "./ai";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
-import { audit, TAG_JOB_BATCH, TAG_JOB_MAX_ATTEMPTS } from "./types";
+import { areaExclusionSql, audit, TAG_JOB_BATCH, TAG_JOB_MAX_ATTEMPTS } from "./types";
 
 export function queueTag(sql: SqlStorage, id: string, contentHash: string) {
   enqueueHashJob(sql, "tag", id, contentHash, true);
@@ -37,12 +37,10 @@ export function listKnownTags(
     where.push(`(m.area IS NULL OR m.area NOT IN (SELECT name FROM areas WHERE private = 1))`);
   }
   if (opts.excludeAreas?.length) {
-    const excluded = new Set(opts.excludeAreas);
-    if (excluded.has("general")) where.push(`m.area IS NOT NULL`);
-    const named = [...excluded].filter((a) => a !== "general");
-    if (named.length) {
-      where.push(`(m.area IS NULL OR m.area NOT IN (${named.map(() => "?").join(",")}))`);
-      args.push(...named);
+    const excl = areaExclusionSql(opts.excludeAreas, "m.area");
+    if (excl.clause) {
+      where.push(excl.clause);
+      args.push(...excl.args);
     }
   }
   return sql.exec(
@@ -50,6 +48,35 @@ export function listKnownTags(
      WHERE ${where.join(" AND ")} GROUP BY mt.tag ORDER BY COUNT(*) DESC, mt.tag LIMIT ?`,
     ...args, limit,
   ).toArray().map((r) => r.tag as string);
+}
+
+/**
+ * Find tags referenced in `query` across ALL visible live memories (not capped to top-200 most frequent tags)
+ * via bounded normalized 1..3-gram direct lookup plus top-200 whole-word matching.
+ */
+export function findMatchingTags(
+  sql: SqlStorage,
+  query: string,
+  opts: { excludeAreas?: string[] } = {},
+): string[] {
+  const found = new Set<string>(tagsNamedIn(query, listKnownTags(sql, 200, opts)));
+  const cands = queryTagCandidates(query, 40).filter((t) => !found.has(t));
+  if (cands.length) {
+    const excl = areaExclusionSql(opts.excludeAreas, "m.area");
+    const extra = excl.clause ? ` AND ${excl.clause}` : "";
+    for (let i = 0; i < cands.length; i += 40) {
+      const batch = cands.slice(i, i + 40);
+      const ph = batch.map(() => "?").join(",");
+      for (const r of sql.exec(
+        `SELECT DISTINCT mt.tag FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
+         WHERE mt.tag IN (${ph}) AND m.status IN ('active','proposed')${extra}`,
+        ...batch, ...excl.args,
+      )) {
+        found.add(r.tag as string);
+      }
+    }
+  }
+  return [...found];
 }
 
 /** Extract 0–4 concrete entity/topic tags for queued memories in the background (alarm). */

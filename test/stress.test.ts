@@ -224,4 +224,56 @@ describe("scale and stress (~840 memories)", () => {
     const r = await w2.h.vault.recall({ query: "Vectorize hybrid recall design", complete: true });
     expect(r.results.some((m) => m.content.includes("Vectorize hybrid recall design"))).toBe(true);
   }, 60_000);
+
+  it("holds resource ceilings under adversarial Slice A+B distributions (>210 tags, >60 candidates, >25 excluded areas, duplicate-only batch undo)", async () => {
+    // Seed >210 tags across memories + one rare tag outside top-200
+    const anchorRows = h.db.prepare(`SELECT id FROM memories WHERE status = 'active' LIMIT 3`).all() as { id: string }[];
+    for (let i = 0; i < 210; i++) {
+      for (const a of anchorRows) {
+        h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, ?)`).run(a.id, `stress-tag-${i}`);
+      }
+    }
+    const rareTarget = h.db.prepare(`SELECT id FROM memories WHERE status = 'active' ORDER BY id DESC LIMIT 1`).get() as { id: string };
+    h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'rare-stress-entity')`).run(rareTarget.id);
+
+    // Observe max judge candidate count across saturated 4-arm query (>60 candidates)
+    const prevClef = h.state.clef;
+    let maxClefCandidates = 0;
+    h.state.clef = (state, questions) => {
+      const count = Object.keys((state.memories ?? {}) as Record<string, string>).length;
+      if (count > maxClefCandidates) maxClefCandidates = count;
+      return prevClef!(state, questions);
+    };
+
+    const q = await h.vault.recall({ query: "rare stress entity parameter setting in May 2026", complete: true, explain: true });
+    h.state.clef = prevClef;
+    expect(maxClefCandidates).toBeGreaterThan(0);
+    expect(maxClefCandidates).toBeLessThanOrEqual(60);
+    expect(q.results.length).toBeGreaterThan(0);
+
+    // Large exclusion list (>25 areas -> json_each path) must stay under 100 SQL bind variables (enforced by SqlStorage)
+    const manyExcluded = Array.from({ length: 30 }, (_, i) => `nonexistent-priv-${i}`);
+    const filtered = await h.vault.recall({
+      query: "Vectorize hybrid recall",
+      after: "2026-01-01",
+      before: "2026-09-30",
+      excludeAreas: manyExcluded,
+    });
+    expect(filtered.results.length).toBeGreaterThan(0);
+
+    // Duplicate-only bulk_remember batch corroborates pre-existing rows and undoBatch reverses cleanly with zero orphans
+    const dupRes = await mcpCall(cursor.access, "bulk_remember", {
+      items: bulkItems1.slice(0, 15).map((it) => ({ content: it.content, type: it.type })),
+      source: "stress-dup-only",
+    });
+    expect(dupRes.data).toMatchObject({ ok: true, added: 0, corroborated: 15 });
+    expect(dupRes.data.batch_id).toBeTruthy();
+
+    const undone = await h.vault.undoBatch(dupRes.data.batch_id, "ui");
+    expect(undone.ok).toBe(true);
+    const orphans = h.db.prepare(
+      `SELECT COUNT(*) AS n FROM memory_corroborations c LEFT JOIN memories m ON m.id = c.memory_id WHERE m.id IS NULL`,
+    ).get() as { n: number };
+    expect(orphans.n).toBe(0);
+  }, 60_000);
 });

@@ -2,14 +2,18 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { defaultGuide } from "./guide";
 import {
-  Backup, contentHash, AREA_SUMMARY_MIN_MEMORIES, fillOwner, isMemoryType, looksLikeSecret,
-  MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne, normalizeArea,
-  normalizeTag, parseQuality, parseRetentionDays, pickArea, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
+  Backup, contentHash, AREA_SUMMARY_MIN_MEMORIES, deriveEventBounds, fillOwner, inferDirectProvenance, isMemoryType,
+  isValidTimezone, looksLikeSecret, MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne,
+  normalizeArea, normalizeTag, parseQuality, parseRetentionDays, pickArea, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
   qualityPrompt, resolveArea, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex,
 } from "./helpers";
 import { backendSummary, resolveAiTarget, runChat, useSqliteVectors } from "./vault/ai";
 import {
-  audit, CLEANUP_EVERY_MS, COLS, findByHash, FORGET_PAGE, getMemory, getSetting, hydrateMemory,
+  recordCorroboration, rememberSourceKey, resetMemoryEvidence, seedInitialEvidence, sessionSourceKey, unionEvidence,
+} from "./vault/corroboration";
+import { privateAreaNames } from "./vault/policies";
+import {
+  areaExclusionSql, audit, CLEANUP_EVERY_MS, COLS, findByHash, FORGET_PAGE, getMemory, getSetting, hydrateMemory,
   isExcluded, ListFilters, Memory, newId, now, PHRASE_MATCH, scrubHiddenLinks, setSetting,
 } from "./vault/types";
 import { migrateVault } from "./vault/schema";
@@ -38,7 +42,7 @@ import {
   CONFLICTS_SQL, DiagnosticsDeps, doctorVault, ELIGIBLE_AREA_SQL, FLAGGED_SQL, healthStatus as getHealthStatus,
   repairDoctorVault, STALE_PROJECT_SQL,
 } from "./vault/diagnostics";
-import { bulkRememberVault, ImportDeps, listBatchesVault, undoBatchVault } from "./vault/import";
+import { AutomaticMergeRecord, bulkRememberVault, ImportDeps, listBatchesVault, undoBatchVault } from "./vault/import";
 import {
   digestSessionsInBackground, expireSessions, expireStaged, listSessions as querySessions,
   listStaged as queryStaged, logSession as doLogSession, promoteStaged,
@@ -125,10 +129,22 @@ export class MemoryVault extends DurableObject<Env> {
 
   // ---------- internals ----------
   /** Automatic merges not undone, from the audit log (so ones older than its retention are unknown). */
-  private automaticMerges(): { into: string; from: string[]; kept: boolean }[] {
-    return this.sql.exec(`SELECT details FROM audit WHERE action = 'merge'`).toArray()
-      .map((r) => JSON.parse(r.details as string) as { into: string; from: string[]; kept?: boolean; undone?: string })
-      .filter((d) => !d.undone).map((d) => ({ into: d.into, from: d.from, kept: !!d.kept }));
+  private automaticMerges(): AutomaticMergeRecord[] {
+    return this.sql.exec(`SELECT id, details FROM audit WHERE action = 'merge'`).toArray()
+      .map((r) => {
+        const d = JSON.parse(r.details as string) as {
+          into: string; from: string[]; kept?: boolean; undone?: string;
+          post_content_hash?: string; post_source_date?: string | null; post_type?: string;
+          kept_prev?: AutomaticMergeRecord["keptPrev"];
+        };
+        return {
+          auditId: Number(r.id), into: d.into, from: d.from, kept: !!d.kept, undone: d.undone,
+          postContentHash: d.post_content_hash, postSourceDate: d.post_source_date, postType: d.post_type,
+          keptPrev: d.kept_prev,
+        };
+      })
+      .filter((d) => !d.undone)
+      .map(({ undone: _u, ...rest }) => rest);
   }
   private audit(action: string, memoryId: string | null, actor = "system", details?: unknown) {
     audit(this.sql, action, memoryId, actor, details);
@@ -182,9 +198,10 @@ export class MemoryVault extends DurableObject<Env> {
     return {
       sql: this.sql, env: this.env,
       scheduleAlarm: () => this.scheduleAlarm(),
+      defaultAllowCorroboration: () => this.approvalMode() === "auto",
       insertProposed: (input: {
         content: string; type: string; source?: string | null; similar_to?: string | null;
-        provenance?: string | null; seen_count?: number | null; actor: string;
+        provenance?: string | null; seen_count?: number | null; source_sessions?: string[]; actor: string;
       }) => this.insertSessionProposed(input),
     };
   }
@@ -192,7 +209,7 @@ export class MemoryVault extends DurableObject<Env> {
   /** Proposed memory from session digest / promotion — no quality LLM gate; still secret/dedupe checked upstream. */
   private async insertSessionProposed(input: {
     content: string; type: string; source?: string | null; similar_to?: string | null;
-    provenance?: string | null; seen_count?: number | null; actor: string;
+    provenance?: string | null; seen_count?: number | null; source_sessions?: string[]; actor: string;
   }) {
     const content = input.content.trim();
     if (!content) return { ok: false, error: "content is empty" };
@@ -200,17 +217,37 @@ export class MemoryVault extends DurableObject<Env> {
     if (looksLikeSecret(content)) return { ok: false, error: "secret" };
     const hash = await contentHash(content);
     if (this.isExcluded(hash)) return { ok: false, error: "excluded" };
-    const dup = this.findByHash(hash);
+    // Visibility-aware check: never return or leak a private-area duplicate ID.
+    const privAreas = privateAreaNames(this.sql);
+    const dup = findByHash(this.sql, hash, privAreas);
     if (dup) return { ok: true, duplicate: true, id: dup.id };
+    // Revalidate similar_to target immediately before persisting so a moved-to-private row is never linked.
+    let similarTo = input.similar_to ?? null;
+    if (similarTo) {
+      const simRow = this.get(similarTo);
+      if (!simRow || (simRow.area && privAreas.includes(simRow.area))) similarTo = null;
+    }
     const id = newId();
     const t = now();
     const type: MemoryType = isMemoryType(input.type) ? input.type : "note";
+    const sessions = (input.source_sessions ?? []).filter((s) => typeof s === "string" && s.trim());
+    const initialCount = Math.max(1, Number(input.seen_count ?? 1), sessions.length);
+    const bounds = deriveEventBounds({ content, type, batch_id: null, created_at: t });
     this.sql.exec(
-      `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, provenance, seen_count)
-       VALUES (?, ?, ?, 'proposed', NULL, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
-      id, content, type, input.source ?? null, hash, t, t, input.similar_to ?? null, input.provenance ?? null, input.seen_count ?? null,
+      `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, provenance, seen_count, last_seen_at, event_start, event_end)
+       VALUES (?, ?, ?, 'proposed', NULL, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      id, content, type, input.source ?? null, hash, t, t, similarTo, input.provenance ?? null, initialCount, bounds.event_start, bounds.event_end,
     );
-    this.audit("remember", id, input.actor, { type, status: "proposed", provenance: input.provenance, seen_count: input.seen_count, session: true });
+    if (sessions.length) {
+      for (const sid of sessions) {
+        seedInitialEvidence(this.sql, id, sessionSourceKey(sid), "session", t);
+      }
+    } else if (input.source?.startsWith("session:")) {
+      seedInitialEvidence(this.sql, id, input.source, "session", t);
+    } else {
+      seedInitialEvidence(this.sql, id, `session:${id}`, "session", t);
+    }
+    this.audit("remember", id, input.actor, { type, status: "proposed", provenance: input.provenance, seen_count: initialCount, session: true });
     await this.afterInsert(id, hash, { excludePrivate: true });
     return { ok: true, id };
   }
@@ -230,8 +267,10 @@ export class MemoryVault extends DurableObject<Env> {
     return idx;
   }
 
-  async logSession(input: { content: string; source?: string; actor?: string }) {
-    return doLogSession(this.sessionDeps(), input);
+  async logSession(input: { content: string; source?: string; actor?: string; allowCorroboration?: boolean }) {
+    // Passive session corroboration requires auto mode AND an eligible caller (never bypasses review mode).
+    const allowCorroboration = this.approvalMode() === "auto" && input.allowCorroboration !== false;
+    return doLogSession(this.sessionDeps(), { ...input, allowCorroboration });
   }
   async listSessions(limit = 50) { return { sessions: querySessions(this.sql, limit) }; }
   async listStaged(limit = 50) { return { staged: queryStaged(this.sql, limit) }; }
@@ -245,13 +284,39 @@ export class MemoryVault extends DurableObject<Env> {
   async remember(input: {
     content: string; type?: string; source?: string; status?: string; supersedes?: string;
     source_date?: string; area?: string; actor?: string; owner_requested?: boolean; excludeAreas?: string[];
+    /** OAuth grant_id so async quality checks re-resolve live policy across awaits. */
+    grantId?: string;
+    /** Stable non-display identity for corroboration dedupe (e.g. OAuth clientId, service token id, "ui"). */
+    sourceIdentity?: string;
+    /** True for browser-authenticated owner UI writes (decoupled from service-token API writes). */
+    isOwnerUi?: boolean;
+    /** True when the caller is exempt from write-time quality gate (browser owner or service-token script). */
+    skipQualityGate?: boolean;
+    /** Explicitly allow/disallow passive active-row corroboration on exact duplicates (false for propose_only / review). */
+    canCorroborate?: boolean;
   }): Promise<{
     ok: boolean; id?: string; status?: MemoryStatus | "not_stored" | "excluded"; type?: MemoryType;
-    supersedes?: string | null; area?: string; note?: string; duplicate?: boolean; message?: string;
-    error?: string; reason?: string; indexed?: number; index_pending?: number; warning?: string;
+    supersedes?: string | null; area?: string; note?: string; duplicate?: boolean; corroborated?: boolean;
+    seen_count?: number; message?: string; error?: string; reason?: string;
+    indexed?: number; index_pending?: number; warning?: string;
   }> {
     const actor = input.actor ?? "agent";
-    const excludedAreas = new Set(input.excludeAreas ?? []);
+    const isOwnerUi = input.isOwnerUi ?? (actor === "ui");
+    const skipQuality = input.skipQualityGate ?? (isOwnerUi || actor === "api:service");
+    const dedupeIdentity = input.sourceIdentity?.trim() || actor;
+    const resolveWriteVis = (): { excludedAreas: Set<string>; excludedList: string[]; writeMode?: string } | null => {
+      if (input.grantId) {
+        if (this.sql.exec(`SELECT 1 FROM revoked_grants WHERE grant_id = ? LIMIT 1`, input.grantId).toArray().length > 0) return null;
+        const pol = doResolveEffectivePolicy(this.sql, input.grantId);
+        if (pol.writeMode === "read_only") return null;
+        return { excludedAreas: new Set(pol.excludedAreas), excludedList: pol.excludedAreas, writeMode: pol.writeMode };
+      }
+      const list = input.excludeAreas ?? [];
+      return { excludedAreas: new Set(list), excludedList: list };
+    };
+    let liveVis = resolveWriteVis();
+    if (!liveVis) return { ok: false, error: "unauthorized" };
+    let { excludedAreas, excludedList } = liveVis;
     const isHidden = (a: string | null) => excludedAreas.size > 0 && (a === null ? excludedAreas.has("general") : excludedAreas.has(a));
     const allAreas = areaDefs(this.sql);
     const effectiveArea: string | undefined = input.area;
@@ -282,9 +347,13 @@ export class MemoryVault extends DurableObject<Env> {
     if (meta) return { ok: false, error: meta.error };
     const hash = await contentHash(content);
     const type: MemoryType = isMemoryType(input.type) ? input.type : "note";
-    let status: MemoryStatus = this.approvalMode() === "auto" ? "active" : "proposed";
+    const approvalMode = this.approvalMode();
+    let status: MemoryStatus = approvalMode === "auto" ? "active" : "proposed";
     if (input.status === "proposed") status = "proposed";
-    if (input.status === "active" && actor === "ui") status = "active"; // only the owner (UI) may force active
+    if (input.status === "active" && (isOwnerUi || actor === "api:service")) status = "active";
+    // Review mode, propose_memory, and propose_only apps never passively corroborate active memories
+    // (decoupled from forced-active owner writes).
+    let canCorroborate = approvalMode === "auto" && (input.canCorroborate ?? true) && status === "active" && input.status !== "proposed";
     if (this.isExcluded(hash)) {
       // Refuse honestly. Restricted apps get a generic reply without naming the forget record; they can still tell
       // that exact wording was refused, an accepted risk (docs/SECURITY-AUDIT.md, L1).
@@ -306,7 +375,7 @@ export class MemoryVault extends DurableObject<Env> {
     const dup = findByHash(this.sql, hash, input.excludeAreas);
     let note: string | undefined;
     if (dup) {
-      const handled = await this.handleDuplicate(dup, supersedes, status, actor, isHidden);
+      const handled = await this.handleDuplicate(dup, supersedes, status, actor, isHidden, { canCorroborate, dedupeIdentity });
       if (handled.done) return handled.response;
       supersedes = handled.supersedes;
       if (supersedes) supersededArea = this.get(supersedes)?.area ?? null;
@@ -335,7 +404,7 @@ export class MemoryVault extends DurableObject<Env> {
     }
 
     // Agents' new wording is checked first; the owner's own writes, and memories the owner asked for, are not.
-    if (!dup && actor !== "ui" && !input.owner_requested) {
+    if (!dup && !skipQuality && !input.owner_requested) {
       const reason = await this.qualityProblem(content, type);
       if (reason) {
         this.audit("quality_reject", null, actor, { type });
@@ -344,19 +413,56 @@ export class MemoryVault extends DurableObject<Env> {
           error: fillOwner(`Not stored: ${reason.replace(/\.?$/, ".")} Save the lasting part instead, standalone and with calendar dates: a decision and its reason, a preference, a fact, or where the project stands. If {owner} explicitly asked you to save this as written, call again with owner_requested: true.`, this.env.OWNER_NAME),
         };
       }
+      // Re-resolve live authorization, exclusion, duplicate, area, and supersedes after async quality check.
+      liveVis = resolveWriteVis();
+      if (!liveVis) return { ok: false, error: "unauthorized" };
+      excludedAreas = liveVis.excludedAreas;
+      excludedList = liveVis.excludedList;
+      if (liveVis.writeMode === "propose_only") {
+        status = "proposed";
+        canCorroborate = false;
+      }
+      if (this.isExcluded(hash)) {
+        if (excludedAreas.size > 0) return { ok: false, status: "not_stored", error: "Memory was not stored." };
+        return { ok: false, status: "excluded", error: "Content matches a forget/exclusion record and was not stored." };
+      }
+      const postDup = findByHash(this.sql, hash, excludedList);
+      if (postDup) {
+        const handled = await this.handleDuplicate(postDup, supersedes, status, actor, isHidden, { canCorroborate, dedupeIdentity });
+        if (handled.done) return handled.response;
+        supersedes = handled.supersedes;
+        note = handled.note;
+      }
+      if (supersedes) {
+        const targetMem = this.get(supersedes);
+        if (!targetMem || isHidden(targetMem.area)) {
+          return { ok: false, error: `supersedes: memory ${supersedes} not found` };
+        }
+      }
+      const postAreas = areaDefs(this.sql);
+      const postPermitted = excludedAreas.size ? postAreas.filter((a) => !excludedAreas.has(a.name)) : postAreas;
+      const postPlanned = pickArea(
+        { content, type, source: input.source ?? null },
+        { explicit: effectiveArea, inherited: supersededArea && !excludedAreas.has(supersededArea) ? supersededArea : null },
+        postPermitted,
+      );
+      if (isHidden(postPlanned.area)) return { ok: false, error: "area not available" };
     }
 
     const id = newId(); const t = now();
+    const provenance = inferDirectProvenance({ content, isOwnerUi, ownerRequested: input.owner_requested });
+    const bounds = deriveEventBounds({ source_date: input.source_date ?? null, content, type, batch_id: null, created_at: t });
     this.sql.exec(
-      `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, provenance, seen_count, last_seen_at, event_start, event_end)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
       id, content, type, status, supersedes, input.source ?? null, hash, input.source_date ?? null,
-      status === "active" && actor === "ui" ? t : null, t, t);
+      status === "active" && isOwnerUi ? t : null, t, t, provenance, bounds.event_start, bounds.event_end);
+    seedInitialEvidence(this.sql, id, rememberSourceKey(dedupeIdentity, t), "remember", t);
     if (supersedes && status === "active") this.markSuperseded(supersedes, id, actor);
-    this.audit("remember", id, actor, { type, status, supersedes });
+    this.audit("remember", id, actor, { type, status, supersedes, ...(provenance ? { provenance } : {}) });
     const idx = await this.afterInsert(id, hash, {
       area: effectiveArea,
-      excludeAreas: input.excludeAreas,
+      excludeAreas: excludedList,
       extraIndexIds: supersedes ? [supersedes] : undefined,
     });
     const rawArea = this.get(id)?.area ?? null;
@@ -370,6 +476,7 @@ export class MemoryVault extends DurableObject<Env> {
     status: MemoryStatus,
     actor: string,
     isHidden: (a: string | null) => boolean,
+    corr?: { canCorroborate: boolean; dedupeIdentity: string },
   ) {
     const existing = { ok: true, duplicate: true, id: dup.id, status: dup.status, message: "Identical memory already exists." };
     if (supersedes === dup.id) return { done: true as const, response: existing };
@@ -387,7 +494,17 @@ export class MemoryVault extends DurableObject<Env> {
       if (!target) return { done: true as const, response: existing };
       return { done: false as const, supersedes: target, note: `This wording was replaced earlier (${dup.id}); stored again so it replaces ${target}.` };
     }
-    if (!supersedes) return { done: true as const, response: existing };
+    if (!supersedes) {
+      if (dup.status === "active" && corr?.canCorroborate) {
+        const t = now();
+        const cr = recordCorroboration(this.sql, dup.id, rememberSourceKey(corr.dedupeIdentity, t), "remember", t);
+        return {
+          done: true as const,
+          response: { ...existing, corroborated: cr.corroborated, seen_count: cr.seen_count },
+        };
+      }
+      return { done: true as const, response: existing };
+    }
     if (dup.status === "proposed") {
       // Already waiting for approval: approving it will also retire the old memory.
       if (dup.supersedes && dup.supersedes !== supersedes) {
@@ -453,10 +570,15 @@ export class MemoryVault extends DurableObject<Env> {
       automaticMerges: () => this.automaticMerges(),
       indexNow: (ids) => this.indexNow(ids),
       scheduleAlarm: () => this.scheduleAlarm(),
+      resolveWritePolicy: (gid: string) => {
+        if (this.sql.exec(`SELECT 1 FROM revoked_grants WHERE grant_id = ? LIMIT 1`, gid).toArray().length > 0) return null;
+        const pol = doResolveEffectivePolicy(this.sql, gid);
+        return { excludedAreas: pol.excludedAreas, writeMode: pol.writeMode };
+      },
     };
   }
 
-  async bulkRemember(input: { items?: unknown[]; text?: string; source?: string; actor?: string; excludeAreas?: string[] }) {
+  async bulkRemember(input: { items?: unknown[]; text?: string; source?: string; actor?: string; excludeAreas?: string[]; canCorroborate?: boolean; grantId?: string }) {
     return bulkRememberVault(this.importDeps(), input);
   }
 
@@ -476,8 +598,24 @@ export class MemoryVault extends DurableObject<Env> {
    * preferences, or as many of those as fit); `complete` lists what was included in full ("general" or "general
    * preferences") and `partial` what was cut to fit.
    */
-  async recall(input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean; excludeAreas?: string[] }) {
-    return recallMemories({ sql: this.sql, env: this.env, staleDays: () => this.projectStaleDays() }, input);
+  async recall(input: {
+    query: string; limit?: number; type?: string; status?: string; area?: string;
+    after?: string; before?: string; complete?: boolean; explain?: boolean; excludeAreas?: string[];
+    grantId?: string;
+  }) {
+    return recallMemories(
+      {
+        sql: this.sql,
+        env: this.env,
+        staleDays: () => this.projectStaleDays(),
+        timezone: () => this.timezoneValue(),
+        resolveExcluded: (gid: string) => {
+          if (this.sql.exec(`SELECT 1 FROM revoked_grants WHERE grant_id = ? LIMIT 1`, gid).toArray().length > 0) return null;
+          return doResolveEffectivePolicy(this.sql, gid).excludedAreas;
+        },
+      },
+      input,
+    );
   }
 
   async listMemories(filters: ListFilters = {}, limit = 50, offset = 0) {
@@ -496,12 +634,8 @@ export class MemoryVault extends DurableObject<Env> {
       where.push("area = ?"); args.push(norm);
     }
     if (excluded.size) {
-      const named = [...excluded].filter((a) => a !== "general");
-      if (excluded.has("general")) where.push("area IS NOT NULL");
-      if (named.length) {
-        where.push(`(area IS NULL OR area NOT IN (${named.map(() => "?").join(",")}))`);
-        args.push(...named);
-      }
+      const excl = areaExclusionSql(excluded);
+      if (excl.clause) { where.push(excl.clause); args.push(...excl.args); }
     }
     if (filters.tag) {
       const tag = normalizeTag(filters.tag);
@@ -662,12 +796,19 @@ export class MemoryVault extends DurableObject<Env> {
       this.sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, m.similar_to, id);
       m = { ...m, supersedes: m.similar_to };
     }
-    // A proposal whose wording is already active (see remember) only carries a replacement: apply it to
-    // the active memory and drop the copy.
-    const twin = this.sql.exec(`SELECT id FROM memories WHERE content_hash = ? AND status = 'active' AND id != ? LIMIT 1`, m.content_hash, id).toArray()[0]?.id as string | undefined;
+    // A proposal whose wording is already active in the EXACT same area (including NULL = general) only carries a
+    // replacement: apply it to the active memory and drop the copy. Different areas (private or denied shared areas)
+    // are never collapsed into a twin, preventing silent destruction of visible replacements or cross-area leakage.
+    const twinRow = this.sql.exec(
+      `SELECT id, area FROM memories WHERE content_hash = ? AND status = 'active' AND id != ? AND area IS ? LIMIT 1`,
+      m.content_hash, id, m.area,
+    ).toArray()[0];
+    const twin = twinRow?.id as string | undefined;
     if (twin) {
       if (m.supersedes && m.supersedes !== twin) this.markSuperseded(m.supersedes, twin, actor);
+      unionEvidence(this.sql, twin, [id]);
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
+      clearMemoryTags(this.sql, id);
       this.audit("approve_merge", twin, actor, { proposal: id, supersedes: m.supersedes });
       await this.indexNow([id]); // also syncs m.supersedes, queued by markSuperseded
       return { ok: true, merged_into: twin };
@@ -700,7 +841,12 @@ export class MemoryVault extends DurableObject<Env> {
     await this.indexNow([id]);
     return { ok: true };
   }
-  async updateMemory(id: string, patch: { content?: string; type?: string }, actor = "ui") {
+  async updateMemory(
+    id: string,
+    patch: { content?: string; type?: string; source_date?: string | null },
+    actor = "ui",
+    opts?: { sourceIdentity?: string },
+  ) {
     const m = this.get(id);
     if (!m) return { ok: false, error: "not found" };
     const content = (patch.content ?? m.content).trim();
@@ -708,24 +854,72 @@ export class MemoryVault extends DurableObject<Env> {
     // Only new text is held to the length limit, so an older long memory can still change type.
     if (content !== m.content.trim() && content.length > MAX_CONTENT_LEN) return { ok: false, error: `content too long (max ${MAX_CONTENT_LEN} chars); split into separate memories` };
     if (looksLikeSecret(content)) return { ok: false, error: "Content looks like a secret; not saved." };
+    let nextSourceDate: string | null = m.source_date;
+    if (patch.source_date !== undefined) {
+      const rawSd = patch.source_date === null ? "" : String(patch.source_date).trim();
+      if (rawSd) {
+        const meta = metadataProblem({ source_date: rawSd });
+        if (meta) return { ok: false, error: meta.error };
+        nextSourceDate = rawSd;
+      } else {
+        nextSourceDate = null;
+      }
+    }
     const hash = await contentHash(content);
-    if (hash !== m.content_hash) {
+    const contentChanged = hash !== m.content_hash;
+    if (contentChanged) {
       if (this.isExcluded(hash)) return { ok: false, error: "That text matches a forgotten memory and can't be saved." };
       const dup = this.findByHash(hash);
       if (dup && dup.id !== id) return { ok: false, error: `Identical memory already exists (${dup.id}).`, duplicate_of: dup.id };
     }
     const type = isMemoryType(patch.type) ? patch.type : m.type;
-    if (actor === "ui") {
-      this.sql.exec(`UPDATE memories SET content = ?, type = ?, content_hash = ?, harmful_count = 0, flagged_reason = NULL, updated_at = ? WHERE id = ?`,
-        content, type, hash, now(), id);
-    } else {
-      this.sql.exec(`UPDATE memories SET content = ?, type = ?, content_hash = ?, updated_at = ? WHERE id = ?`,
-        content, type, hash, now(), id);
+    const typeChanged = type !== m.type;
+    const sourceDateChanged = patch.source_date !== undefined && nextSourceDate !== m.source_date;
+    const t = now();
+    const nextBounds = (() => {
+      if (contentChanged || sourceDateChanged) {
+        return deriveEventBounds({ source_date: nextSourceDate, content, type, batch_id: m.batch_id, created_at: m.created_at });
+      }
+      if (typeChanged) {
+        const wasFallbackEligible = !m.batch_id && (m.type === "decision" || m.type === "project");
+        const isFallbackEligible = !m.batch_id && (type === "decision" || type === "project");
+        if (!m.event_start && isFallbackEligible) {
+          return deriveEventBounds({ source_date: nextSourceDate, content, type, batch_id: m.batch_id, created_at: m.created_at });
+        }
+        const createdDay = m.created_at.slice(0, 10);
+        if (wasFallbackEligible && !isFallbackEligible && m.event_start === createdDay && m.event_end === createdDay) {
+          return deriveEventBounds({ source_date: nextSourceDate, content, type, batch_id: m.batch_id, created_at: m.created_at });
+        }
+      }
+      return { event_start: m.event_start ?? null, event_end: m.event_end ?? null };
+    })();
+    if (!contentChanged) {
+      // Metadata-only or formatting-equivalent edit: preserve harmful flags, embeddings, tags, merged bounds, and corroboration ledger.
+      this.sql.exec(
+        `UPDATE memories SET content = ?, type = ?, source_date = ?, event_start = ?, event_end = ?, updated_at = ? WHERE id = ?`,
+        content, type, nextSourceDate, nextBounds.event_start, nextBounds.event_end, t, id,
+      );
+      if (typeChanged) markAreaDirty(this.sql, m.area);
+      this.audit("update", id, actor, { type, ...(patch.source_date !== undefined ? { source_date: nextSourceDate } : {}) });
+      return { ok: true };
     }
+    // Substantive content-hash change: reset corroboration ledger to a fresh baseline, clear UI harmful flag, re-index.
+    if (actor === "ui") {
+      this.sql.exec(
+        `UPDATE memories SET content = ?, type = ?, source_date = ?, event_start = ?, event_end = ?, content_hash = ?, harmful_count = 0, flagged_reason = NULL, updated_at = ? WHERE id = ?`,
+        content, type, nextSourceDate, nextBounds.event_start, nextBounds.event_end, hash, t, id,
+      );
+    } else {
+      this.sql.exec(
+        `UPDATE memories SET content = ?, type = ?, source_date = ?, event_start = ?, event_end = ?, content_hash = ?, updated_at = ? WHERE id = ?`,
+        content, type, nextSourceDate, nextBounds.event_start, nextBounds.event_end, hash, t, id,
+      );
+    }
+    resetMemoryEvidence(this.sql, id, rememberSourceKey(opts?.sourceIdentity ?? actor, t), "remember", t);
     markAreaDirty(this.sql, m.area);
     this.audit("update", id, actor, { type });
     labelMemoryArea(this.sql, id, { reset: true });
-    if (hash !== m.content_hash) queueTag(this.sql, id, hash);
+    queueTag(this.sql, id, hash);
     doPromoteAreas(this.sql);
     await this.scheduleAlarm();
     // The stored embedding no longer matches content_hash, so it is treated as stale until re-embedded.
@@ -750,22 +944,27 @@ export class MemoryVault extends DurableObject<Env> {
       const where = [PHRASE_MATCH];
       const args: unknown[] = [q];
       if (excluded.size) {
-        const named = [...excluded].filter((a) => a !== "general");
-        if (excluded.has("general")) where.push("area IS NOT NULL");
-        if (named.length) {
-          where.push(`(area IS NULL OR area NOT IN (${named.map(() => "?").join(",")}))`);
-          args.push(...named);
-        }
+        const excl = areaExclusionSql(excluded);
+        if (excl.clause) { where.push(excl.clause); args.push(...excl.args); }
       }
       const w = where.join(" AND ");
       total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${w}`, ...args).one().n as number;
       targets = this.sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY created_at, id LIMIT ?`, ...args, FORGET_PAGE).toArray().map((r) => hydrateMemory(r)!);
     } else return { ok: false, error: "provide id, or a query of at least 3 characters" };
+    const stagedEvidenceMatch =
+      `${PHRASE_MATCH} OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(evidence) THEN evidence ELSE '[]' END) ` +
+      `WHERE instr(lower(COALESCE(json_extract(value, '$.snippet'), '')), lower(?)) > 0)`;
     const remaining = total - targets.length;
-    if (input.dry_run) return {
-      ok: true, dry_run: true, total_matches: total, remaining_after: remaining,
-      would_forget: targets.map((m) => ({ id: m.id, content: m.content, status: m.status })),
-    };
+    if (input.dry_run) {
+      const stagedMatches = !input.id && input.query && !input.excludeAreas?.length
+        ? Number(this.sql.exec(`SELECT COUNT(*) AS n FROM staged_candidates WHERE ${stagedEvidenceMatch}`, input.query.trim(), input.query.trim()).one().n)
+        : 0;
+      return {
+        ok: true, dry_run: true, total_matches: total, remaining_after: remaining,
+        staged_matches: stagedMatches > 0 ? stagedMatches : undefined,
+        would_forget: targets.map((m) => ({ id: m.id, content: m.content, status: m.status })),
+      };
+    }
     const t = now();
     for (const m of targets) {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, m.id);
@@ -777,7 +976,8 @@ export class MemoryVault extends DurableObject<Env> {
       this.audit("forget", m.id, actor); // content-free on purpose
     }
     if (!input.id && input.query && !input.excludeAreas?.length) {
-      this.sql.exec(`DELETE FROM staged_candidates WHERE ${PHRASE_MATCH}`, input.query.trim());
+      const q = input.query.trim();
+      this.sql.exec(`DELETE FROM staged_candidates WHERE ${stagedEvidenceMatch}`, q, q);
     }
     await this.indexNow(targets.map((m) => m.id));
     return { ok: true, forgotten: targets.length, remaining, ids: targets.map((m) => m.id) };
@@ -842,6 +1042,25 @@ export class MemoryVault extends DurableObject<Env> {
     this.audit("set_stale_days", null, actor, { project_stale_days: n });
     return { ok: true, project_stale_days: n };
   }
+  private timezoneValue(): string | null {
+    const raw = getSetting(this.sql, "timezone");
+    return raw && isValidTimezone(raw) ? raw : null;
+  }
+  async getTimezone(): Promise<string | null> { return this.timezoneValue(); }
+  async setTimezone(tz: unknown, actor = "ui") {
+    if (tz === null || tz === "" || (typeof tz === "string" && !tz.trim())) {
+      this.sql.exec(`DELETE FROM settings WHERE key = 'timezone'`);
+      this.audit("set_timezone", null, actor, { timezone: null });
+      return { ok: true, timezone: null };
+    }
+    if (!isValidTimezone(tz)) {
+      return { ok: false, error: "timezone must be a valid IANA timezone (e.g. America/Chicago, UTC) or empty to reset" };
+    }
+    const clean = tz.trim();
+    setSetting(this.sql, "timezone", clean);
+    this.audit("set_timezone", null, actor, { timezone: clean });
+    return { ok: true, timezone: clean };
+  }
   async getSettings() {
     const counts = Object.fromEntries(this.sql.exec(`SELECT status, COUNT(*) AS n FROM memories GROUP BY status`).toArray().map((r) => [r.status, r.n]));
     const conflicts = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${CONFLICTS_SQL}`).one().n);
@@ -858,6 +1077,7 @@ export class MemoryVault extends DurableObject<Env> {
       approval_mode: this.approvalMode(),
       retention: this.retention(),
       project_stale_days: staleDays,
+      timezone: this.timezoneValue(),
       last_cleanup: last ? JSON.parse(last) : null,
       counts, conflicts, flagged, stale_projects, proposed_skills, active_skills,
       index: getIndexStatus(this.sql),
@@ -920,8 +1140,10 @@ export class MemoryVault extends DurableObject<Env> {
     }
     let audit = 0;
     if (audCut) {
-      audit = this.sql.exec(`SELECT COUNT(*) AS n FROM audit WHERE timestamp < ?`, audCut).one().n as number;
-      this.sql.exec(`DELETE FROM audit WHERE timestamp < ?`, audCut);
+      // Preserve active (non-undone) merge lineage rows while their target memory still exists so undoMerge/undoBatch never break.
+      const expAudWhere = `timestamp < ? AND NOT (action = 'merge' AND json_extract(details, '$.undone') IS NULL AND memory_id IN (SELECT id FROM memories))`;
+      audit = this.sql.exec(`SELECT COUNT(*) AS n FROM audit WHERE ${expAudWhere}`, audCut).one().n as number;
+      this.sql.exec(`DELETE FROM audit WHERE ${expAudWhere}`, audCut);
     }
     const sessions = sessCut ? expireSessions(this.sql, sessCut) : 0;
     const staged = stagedCut ? expireStaged(this.sql, stagedCut) : 0;
@@ -976,7 +1198,19 @@ export class MemoryVault extends DurableObject<Env> {
     return { ok: true };
   }
   async recentAudit(limit = 50) {
-    return this.sql.exec(`SELECT * FROM audit ORDER BY id DESC LIMIT ?`, limit).toArray();
+    // Strip internal undo snapshots (e.g. `kept_prev.bumped_evidence` containing raw source keys) from public audit output.
+    return this.sql.exec(`SELECT * FROM audit ORDER BY id DESC LIMIT ?`, limit).toArray().map((row) => {
+      if (row.action === "merge" && typeof row.details === "string") {
+        try {
+          const d = JSON.parse(row.details) as Record<string, unknown>;
+          if ("kept_prev" in d) {
+            const { kept_prev: _kp, ...safe } = d;
+            return { ...row, details: JSON.stringify(safe) };
+          }
+        } catch { /* leave as-is */ }
+      }
+      return row;
+    });
   }
 
   private backupDeps() {

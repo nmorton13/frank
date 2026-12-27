@@ -1,7 +1,8 @@
-// Durable Object SQLite schema and idempotent v1..v18 migrations.
+// Durable Object SQLite schema and idempotent v1..v22 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
-import { collapseVia, ownerTagBlocklist, parseStoredTags } from "../helpers";
+import { collapseVia, deriveEventBounds, ownerTagBlocklist, parseStoredTags } from "../helpers";
+import { batchSourceKey, legacySourceKey } from "./corroboration";
 import { now } from "./types";
 
 export interface MigrationHooks {
@@ -313,4 +314,93 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   // v21: atomic single-use consent handles and client-level revocation tombstones.
   sql.exec(`CREATE TABLE IF NOT EXISTS consumed_consents (handle_hash TEXT PRIMARY KEY, consumed_at TEXT NOT NULL)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS revoked_clients (client_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL)`);
+  // v22: authoritative corroboration ledger, last_seen_at freshness, session corroboration gate, and staged evidence trails.
+  const memCols22 = sql.exec(`PRAGMA table_info(memories)`).toArray().map((r) => r.name);
+  if (!memCols22.includes("last_seen_at")) {
+    sql.exec(`ALTER TABLE memories ADD COLUMN last_seen_at TEXT`);
+  }
+  const sessCols22 = sql.exec(`PRAGMA table_info(sessions)`).toArray().map((r) => r.name);
+  if (!sessCols22.includes("allow_corroboration")) {
+    sql.exec(`ALTER TABLE sessions ADD COLUMN allow_corroboration INTEGER NOT NULL DEFAULT 0`);
+  }
+  const stgCols22 = sql.exec(`PRAGMA table_info(staged_candidates)`).toArray().map((r) => r.name);
+  if (!stgCols22.includes("evidence")) {
+    sql.exec(`ALTER TABLE staged_candidates ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (!stgCols22.includes("seen_sessions")) {
+    sql.exec(`ALTER TABLE staged_candidates ADD COLUMN seen_sessions TEXT NOT NULL DEFAULT '[]'`);
+  }
+  sql.exec(`CREATE TABLE IF NOT EXISTS memory_corroborations (
+    memory_id TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('remember','session','batch','legacy')),
+    seen_at TEXT,
+    origin_merge_id INTEGER,
+    PRIMARY KEY (memory_id, source_key)
+  )`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_corr_source ON memory_corroborations(source_key)`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS memories_ad_corr AFTER DELETE ON memories BEGIN
+    DELETE FROM memory_corroborations WHERE memory_id = old.id;
+  END`);
+  const migrated22 = sql.exec(`SELECT value FROM settings WHERE key = 'migration_v22_corroborations'`).toArray()[0];
+  if (!migrated22) {
+    // Seed ledger for all existing memories without fabricating fresh last_seen_at timestamps.
+    const existingMems = sql.exec(
+      `SELECT id, batch_id, created_at, seen_count FROM memories
+       WHERE id NOT IN (SELECT DISTINCT memory_id FROM memory_corroborations)`,
+    ).toArray() as { id: string; batch_id: string | null; created_at: string; seen_count: number | null }[];
+    for (const m of existingMems) {
+      const legacyCount = m.seen_count != null && Number.isInteger(Number(m.seen_count)) ? Math.min(Math.max(Number(m.seen_count), 1), 10_000) : 1;
+      if (legacyCount >= 2) {
+        // Legacy multi-sighting rows lack historical session timestamps; keep seen_at NULL so migration never fakes freshness.
+        for (let i = 1; i <= legacyCount; i++) {
+          sql.exec(
+            `INSERT OR IGNORE INTO memory_corroborations(memory_id, source_key, source_kind, seen_at, origin_merge_id)
+             VALUES (?, ?, 'legacy', NULL, NULL)`,
+            m.id, legacySourceKey(m.id, i),
+          );
+        }
+      } else if (m.batch_id) {
+        sql.exec(
+          `INSERT OR IGNORE INTO memory_corroborations(memory_id, source_key, source_kind, seen_at, origin_merge_id)
+           VALUES (?, ?, 'batch', ?, NULL)`,
+          m.id, batchSourceKey(m.batch_id), m.created_at,
+        );
+      } else {
+        sql.exec(
+          `INSERT OR IGNORE INTO memory_corroborations(memory_id, source_key, source_kind, seen_at, origin_merge_id)
+           VALUES (?, ?, 'legacy', ?, NULL)`,
+          m.id, legacySourceKey(m.id, 1), m.created_at,
+        );
+      }
+      // Keep cached seen_count strictly consistent with the authoritative ledger.
+      sql.exec(`UPDATE memories SET seen_count = ? WHERE id = ?`, legacyCount, m.id);
+    }
+    // Backfill staged_candidates seen_sessions and evidence from existing session_id/content.
+    for (const s of sql.exec(`SELECT id, content, session_id, updated_at FROM staged_candidates WHERE seen_sessions = '[]' AND session_id IS NOT NULL`).toArray()) {
+      const sid = s.session_id as string;
+      const snippet = String(s.content ?? "").slice(0, 240);
+      const ev = [{ session_id: sid, snippet, at: s.updated_at as string }];
+      sql.exec(`UPDATE staged_candidates SET seen_sessions = ?, evidence = ? WHERE id = ?`, JSON.stringify([sid]), JSON.stringify(ev), s.id);
+    }
+    sql.exec(`INSERT OR REPLACE INTO settings(key, value) VALUES ('migration_v22_corroborations', '1')`);
+  }
+  // v23: bi-temporal event_start / event_end bounds + index + restart-safe backfill.
+  const memCols23 = sql.exec(`PRAGMA table_info(memories)`).toArray().map((r) => r.name);
+  if (!memCols23.includes("event_start")) sql.exec(`ALTER TABLE memories ADD COLUMN event_start TEXT`);
+  if (!memCols23.includes("event_end")) sql.exec(`ALTER TABLE memories ADD COLUMN event_end TEXT`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_mem_event ON memories(event_start, event_end, status)`);
+  const migrated23 = sql.exec(`SELECT value FROM settings WHERE key = 'migration_v23_event_dates'`).toArray()[0];
+  if (!migrated23) {
+    const rows = sql.exec(`SELECT id, content, source_date, type, batch_id, created_at FROM memories WHERE event_start IS NULL`).toArray() as {
+      id: string; content: string; source_date: string | null; type: string; batch_id: string | null; created_at: string;
+    }[];
+    for (const m of rows) {
+      const b = deriveEventBounds(m);
+      if (b.event_start || b.event_end) {
+        sql.exec(`UPDATE memories SET event_start = ?, event_end = ? WHERE id = ?`, b.event_start, b.event_end, m.id);
+      }
+    }
+    sql.exec(`INSERT OR REPLACE INTO settings(key, value) VALUES ('migration_v23_event_dates', '1')`);
+  }
 }

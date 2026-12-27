@@ -2,6 +2,16 @@
 
 This document covers how **Frank** (*File Repository for Archival Network Knowledge*) works under the hood — models, recall scoring, areas, deduplication, background jobs, retention, and the HTTP API. For setup and connecting MCP clients, see [README.md](README.md).
 
+## Non-Negotiable Invariants
+
+1. **SQLite is the source of truth:** All eligibility, visibility, event dates, corroboration ledger state (`memory_corroborations`), and embeddings stay authoritative in the Durable Object SQLite database; external indexes (Vectorize) are derived caches.
+2. **Data-layer privacy & write boundaries:** Private areas and per-grant OAuth exclusions are enforced in SQL before ranking, tagging, or session matching—never only at serialization time. `propose_only` apps and `review`-mode writes never passively corroborate active memories directly or via `log_session`.
+3. **Zero extra LLM stages on hot paths:** `recall`, `remember`, and `bulk_remember` use deterministic temporal parsing and ledger queries—no extra LLM calls.
+4. **Honest `updated_at`:** Passive corroborations update `seen_count` and `last_seen_at` only, never `updated_at` or `confirmed_at`. Migration never fabricates fresh `last_seen_at` on legacy records.
+5. **Hard filter vs. soft boost:** Natural-language dates in `query` boost/add candidates without hiding undated memories; explicit `after`/`before` strictly filters every arm before `LIMIT`, keeps judging active on MCP recall, and suppresses all appended context (`complete: []`, no `area_summary`).
+6. **Score & penalty integrity:** Positive modifiers saturate at `1.0` *before* subtracting asymmetric harmful penalties, and raw judge probabilities `< 0.3` are rejected before adding corroboration tie-breakers.
+7. **Reversible lifecycles & DO SQLite limits:** `undoBatch` and `undoMerge` reverse attributable corroborations without clobbering later independent evidence; every SQL query stays under 100 bind parameters (using `json_each(?)` for large exclusion lists and chunked positive `IN` lookups) and avoids `LIKE` on arbitrary user strings.
+
 ## Stack & models
 
 Frank runs in two modes from the same codebase — **Cloudflare** (default, via `wrangler.jsonc`) or **100% local** (via `wrangler.local-only.jsonc` + `.dev.vars`):
@@ -28,16 +38,17 @@ All AI and vector calls go through [src/vault/ai.ts](src/vault/ai.ts), switching
 - **Local auth & Tailscale Serve:** `DEV_OWNER_EMAIL` signs in `localhost`/`127.0.0.1` when Cloudflare Access is not configured (disabled unconditionally whenever Access is configured). Non-loopback `DEV_ALLOWED_HOSTS` (e.g. a private `tailscale serve` `.ts.net` hostname) and optional `LOCAL_MCP_NO_AUTH=1` additionally require explicit `ALLOW_DEV_AUTH=1`; local agents use OAuth 2.1 by default.
 - **Portable backups:** `backupVault` stamps the active `embed_model`, and `restoreVault` preserves vectors when models match (enforcing 768 dims only on Vectorize) or automatically queues background re-embedding when moving between Cloudflare and a different local embedding model.
 
-## Hybrid recall & Clef judging
+## 4-Arm Hybrid Recall, Bi-Temporal Dates & Corroboration
 
-Recall is hybrid:
+Recall combines four deterministic/vector retrieval arms with zero extra LLM calls:
 
-- **Candidates:** Vectorize returns the 20 best eligible semantic matches (from 100 candidates), and FTS5 `bm25` returns the 20 best eligible keyword matches (words are stemmed, so "live" also finds "lives", and stopwords like "what" and "at" are ignored).
-- **Scoring:** Each hit is scored by its cosine similarity (75%) and its keyword strength relative to the best keyword hit (25%), with an asymmetric penalty if agents have reported the memory `harmful` (4:1 against `helpful`; old memories are never decayed by age alone). Active status and recency only nudge near-ties, so a strongly matching *proposed* memory still outranks a weak *active* one. Superseded and rejected items are excluded unless requested.
-- **Clef judging (agent recall):** MCP `recall` (or `complete=1`) sends a looser candidate set to `@cf/cloudflare/clef` — the 30 closest memories by meaning with no cutoff, plus the keyword hits, plus up to 10 cross-area 1-hop candidates sharing entity tags with the query or top hits — asking for each *"does this memory help answer the question?"* in one call.
-  - Matches with probability ≥ 0.3 are returned, ranked by relevance (minus any harmful penalty) and diversified with **Maximal Marginal Relevance (MMR)** over cached embeddings so near-redundant hits don't crowd out distinct facts (`judged: true`).
-  - On a real vault, Clef put the right memory first for 34 of 34 test questions (scoring alone: 30), including `"what laptop do I use?"` against a memory that only says `"MacBook"`, and returned nothing for questions the vault can't answer (scoring alone: 15 unrelated matches on 8 such questions), for ~1 second and ~$0.0014 per recall.
-- **Fallbacks:** If Clef fails or takes over 8 seconds, recall falls back to the hybrid scoring above. Dashboard search always uses scoring. If Workers AI or Vectorize is unavailable (for example in local dev), writes still succeed and recall falls back to keyword-only (`mode: "keyword-only"`).
+- **Arm 1 — Semantic:** Vectorize (`topK: 100` + fresh/pending SQLite + area pass) or SQLite local vectors. When explicit `after`/`before` hard filters are set, Cloudflare mode scores eligible in-window SQLite embeddings directly (reusing the single query embedding) so out-of-window Vectorize neighbors cannot crowd out in-window matches.
+- **Arm 2 — Keyword (FTS5 BM25):** Porter-stemmed FTS5 over `content` and `area_terms`. Recognized natural-language date phrases are stripped from the lexical query so ISO dates don't match unrelated numbers; non-judged fallback uses strict non-stopword filtering.
+- **Arm 3 — Bi-Temporal Event Dates (`event_start` / `event_end`):** Auto-derived with zero LLM calls from `source_date` → explicit calendar dates in `content` → `created_at` UTC date fallback *only* for undated non-imported `decision`/`project` memories. Natural-language dates in `query` (anchored in optional `settings.timezone`, with ±1-day UTC cushion for single-day relative phrases when unset) run as an additive arm; explicit `after`/`before` (`YYYY-MM-DD`) act as a hard filter across all arms and suppress `complete: true` context dumps (`complete: []`).
+- **Arm 4 — Universal IDF-Weighted Entity Tags:** Runs across all recall modes (judged, fallback, and dashboard). Discovers query-named tags via bounded 1..3-gram direct lookup against `memory_tags` (no top-200 rare-tag blind spot) and weights tags by `log((N + 1) / (df + 1))`.
+- **Judged mode (MCP recall / `complete=1`):** Deterministic RRF (`k = 30`) shortlist selection preserves top 30 loose semantic candidates + guaranteed representation for up to 10 temporal and 10 tag hits (recycling overlap up to `CLEF_MAX = 60`), then scores with `@cf/cloudflare/clef` (or local `reranker`/`llm`). Raw probabilities `< 0.3` are dropped before adding a bounded corroboration tie-breaker (`<= 0.025`), followed by asymmetric harmful penalty (`max(0, min(1, p + boost) - penalty)`) and MMR diversification.
+- **Non-judged fallback (dashboard search / `JUDGE_BACKEND=off` / judge timeout):** Strictly gated arms (semantic cutoff, strict FTS, IDF tag floor, topical abstention for dated queries) are fused via globally normalized strength-modulated 4-arm weighted fusion (`base ∈ [0, 1]`), plus area/status/recency/corroboration modifiers saturated before subtracting harmful penalties, then MMR.
+- **Corroboration ledger (`memory_corroborations`):** Tracks distinct sightings across `remember` (keyed by stable OAuth `clientId`/principal + UTC day), `log_session` (exact hash + judged non-conflict near-dups over non-private areas), `bulk_remember` (`batch:<id>`, including duplicate-only batches), and background merges (`origin_merge_id` for clean selective `undoMerge`/`undoBatch`). `seen_count` and `last_seen_at` are cached aggregates; `project` staleness checks `max(updated_at, coalesce(last_seen_at, ''))`; `slimMemory` surfaces `provenance`, `seen` (`>= 2`), and `last_seen`.
 
 ## MCP tools, resources & write quality check
 
@@ -138,7 +149,7 @@ All `/api/*` routes require Cloudflare Access identity (your browser session or 
 
 - **Health & diagnostics:** `GET /health` · `GET /connect` · `GET /api/health` (`?strict=1`, includes active `backend: { vector, ai, judge }`) · `GET /api/doctor` · `POST /api/doctor/repair` · `POST /api/cleanup`
 - **Guide & settings:** `GET/PUT /api/guide` · `GET /api/guide/default` · `GET /api/guide/versions/:version` · `GET/PUT /api/settings`
-- **Memories:** `GET/POST /api/memories` (`?area=`, `general`, `?tag=`, `?conflicts=1`, `?flagged=1`, `?stale=1`) · `PATCH/DELETE /api/memories/:id` · `GET /api/memories/:id/history` · `POST /api/memories/:id/{approve,reject,forget,touch,evergreen,outcome,conflict}` (`approve?supersede_similar=1`) · `POST /api/memories/:id/area` · `GET /api/recall?q=` (`&area=`, `&complete=1`, `&explain=1`)
+- **Memories:** `GET/POST /api/memories` (`?area=`, `general`, `?tag=`, `?conflicts=1`, `?flagged=1`, `?stale=1`) · `PATCH/DELETE /api/memories/:id` (`content`, `type`, `source_date`) · `GET /api/memories/:id/history` · `POST /api/memories/:id/{approve,reject,forget,touch,evergreen,outcome,conflict}` (`approve?supersede_similar=1`) · `POST /api/memories/:id/area` · `GET /api/recall?q=` (`&area=`, `&after=YYYY-MM-DD`, `&before=YYYY-MM-DD`, `&complete=1`, `&explain=1`)
 - **Sessions & staging:** `GET/POST /api/sessions` · `GET /api/staged` · `POST /api/staged/:id/promote`
 - **Areas & merges:** `GET/POST /api/areas` · `PATCH /api/areas/:name` (`{private}`) · `POST /api/areas/:name/{merge,summarize,unblock}` · `DELETE /api/areas/:name` · `POST /api/areas/undo-run` · `GET /api/merges` · `POST /api/merges/undo` (`{id}`)
 - **Skills:** `GET/POST /api/skills` (`?status=`, `?enabled=1`) · `POST /api/skills/import-url` · `PATCH/DELETE /api/skills/:id` · `POST /api/skills/:id/{approve,reject}`

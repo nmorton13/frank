@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { spawnSync } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/index";
 import { createWorker } from "./support/worker-harness";
 
 const listedGrants = async (w: ReturnType<typeof createWorker>) => ((await (await w.api("/oauth/grants")).json()) as { grant_id: string }[]).map((g) => g.grant_id);
@@ -258,5 +261,194 @@ describe("MCP resources, get_history tool, and new dashboard APIs", () => {
     };
     const restoreRes = await w.h.vault.restore(badBackup, { replace: true }, "ui");
     expect(restoreRes.ok).toBe(false);
+  });
+});
+
+describe("Slice B HTTP/MCP contracts: after/before validation, atomic settings, owner vs service-token provenance, and CLI", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const mcpCall = async (w: ReturnType<typeof createWorker>, access: string, name: string, args: Record<string, unknown>) => {
+    const r = await w.call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${access}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    const text = await r.text();
+    const jsonLine = text.split("\n").find((l) => l.startsWith("data: "))?.slice(6) ?? text;
+    return { status: r.status, body: JSON.parse(jsonLine) };
+  };
+
+  it("validates after/before strictly on HTTP GET /api/recall and MCP recall tool", async () => {
+    const w = createWorker();
+    const app = await w.connect("Date App");
+    const m = await (await w.api("/memories", "POST", {
+      content: "Launched beta on 2026-10-15.",
+      type: "fact",
+      source_date: "2026-10-15",
+    })).json() as { id: string };
+
+    // Valid HTTP range succeeds
+    const okHttp = await w.api("/recall?q=beta&after=2026-10-01&before=2026-10-31");
+    expect(okHttp.status).toBe(200);
+    expect(((await okHttp.json()) as { results: { id: string }[] }).results.map((r) => r.id)).toContain(m.id);
+
+    // Table-driven invalid HTTP queries return 400
+    for (const qs of [
+      "q=beta&after=2026-10",
+      "q=beta&after=2026-02-29",
+      "q=beta&before=not-a-date",
+      "q=beta&after=",
+      "q=beta&after=2026-10-20&before=2026-10-10",
+    ]) {
+      const bad = await w.api(`/recall?${qs}`);
+      expect(bad.status, qs).toBe(400);
+    }
+
+    // Valid MCP recall succeeds and returns slimMemory fields (provenance, seen >= 2, last_seen)
+    await mcpCall(w, app.access, "remember", { content: "Launched beta on 2026-10-15.", type: "fact" });
+    const okMcp = await mcpCall(w, app.access, "recall", { query: "beta", after: "2026-10-01", before: "2026-10-31" });
+    const parsedOk = JSON.parse(okMcp.body.result.content[0].text);
+    expect(parsedOk.results[0]).toMatchObject({ id: m.id, provenance: "explicit_user", seen: 2 });
+    expect(parsedOk.results[0].last_seen).toBeTruthy();
+
+    // Invalid MCP date filters are rejected (isError or ok: false)
+    for (const badArgs of [
+      { query: "beta", after: "2026-10" },
+      { query: "beta", after: "2026-02-29" },
+      { query: "beta", after: "2026-10-20", before: "2026-10-10" },
+    ]) {
+      const badMcp = await mcpCall(w, app.access, "recall", badArgs);
+      const isErr = badMcp.body.result?.isError === true || Boolean(badMcp.body.error) ||
+        JSON.parse(badMcp.body.result?.content?.[0]?.text || "{}").ok === false;
+      expect(isErr, JSON.stringify(badArgs)).toBe(true);
+    }
+  });
+
+  it("validates PUT /api/settings atomically so an invalid timezone does not partially apply other settings", async () => {
+    const w = createWorker();
+    const before = (await (await w.api("/settings")).json()) as any;
+    expect(before.timezone).toBeNull();
+
+    // Mixed invalid timezone + valid project_stale_days must fail 400 and leave BOTH unchanged
+    const bad = await w.api("/settings", "PUT", { project_stale_days: 90, timezone: "Mars/Olympus" });
+    expect(bad.status).toBe(400);
+    const afterBad = (await (await w.api("/settings")).json()) as any;
+    expect(afterBad.project_stale_days).toBe(before.project_stale_days);
+    expect(afterBad.timezone).toBeNull();
+
+    // Valid IANA timezone persists and can be cleared with empty string
+    const ok = await w.api("/settings", "PUT", { project_stale_days: 60, timezone: "America/Chicago" });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ project_stale_days: 60, timezone: "America/Chicago" });
+
+    const cleared = await w.api("/settings", "PUT", { timezone: "" });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ timezone: null });
+  });
+
+  it("distinguishes owner UI vs service-token provenance and ignores spoofed identity fields in request bodies", async () => {
+    const w = createWorker();
+    // Owner UI write: explicit_user even if body attempts to spoof actor/isOwnerUi/sourceIdentity
+    const ownerRes = await w.api("/memories", "POST", {
+      content: "Sam tracks workouts in Strava.",
+      type: "fact",
+      actor: "spoofed_actor",
+      isOwnerUi: false,
+      sourceIdentity: "spoofed:id",
+    });
+    expect(ownerRes.status).toBe(200);
+    const ownerMem = (await ownerRes.json()) as { id: string };
+    expect((await w.h.vault.getMemory(ownerMem.id))?.provenance).toBe("explicit_user");
+    expect(w.h.evidenceOf(ownerMem.id).keys.some((k) => k.includes("spoofed"))).toBe(false);
+
+    // Service token ("script") calling /api/memories through Cloudflare Access keeps /api/* access
+    // without falsely marking provenance as explicit_user
+    const TEAM = "https://example.cloudflareaccess.com";
+    const AUD = "aud-script-test";
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = { ...(await exportJWK(publicKey)), kid: "ks1", alg: "RS256", use: "sig" };
+    vi.stubGlobal("fetch", async (url: string | URL) =>
+      String(url) === `${TEAM}/cdn-cgi/access/certs`
+        ? new Response(JSON.stringify({ keys: [jwk] }), { headers: { "content-type": "application/json" } })
+        : new Response("no", { status: 404 }));
+    const jwt = await new SignJWT({ common_name: "cli.access" })
+      .setProtectedHeader({ alg: "RS256", kid: "ks1" })
+      .setIssuer(TEAM)
+      .setAudience(AUD)
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(privateKey);
+
+    const scriptEnv = {
+      ...w.env,
+      DEV_OWNER_EMAIL: undefined,
+      ACCESS_TEAM_DOMAIN: TEAM,
+      ACCESS_AUD: AUD,
+      ACCESS_ALLOWED_EMAILS: "owner@example.com",
+      ACCESS_SERVICE_TOKENS: "cli.access",
+    };
+    const req = new Request("https://memory.example.com/api/memories", {
+      method: "POST",
+      headers: {
+        "cf-access-jwt-assertion": jwt,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        content: "Automated script note from CI runner.",
+        type: "note",
+        isOwnerUi: true,
+        sourceIdentity: "spoofed:script",
+      }),
+    });
+    const scriptRes = await worker.fetch(req, scriptEnv, { waitUntil() {}, passThroughOnException() {} } as any);
+    expect(scriptRes.status).toBe(200);
+    const scriptMem = (await scriptRes.json()) as { id: string };
+    const saved = await w.h.vault.getMemory(scriptMem.id);
+    // Without owner_requested, service token stays ambiguous (null) instead of falsely claiming explicit_user
+    expect(saved?.provenance).toBeNull();
+    expect(w.h.evidenceOf(scriptMem.id).keys.some((k) => k.includes("spoofed"))).toBe(false);
+
+    // Prefix "Inferred:" (with or without space) records inferred provenance; string "false" for owner_requested is ignored
+    const req2 = new Request("https://memory.example.com/api/memories", {
+      method: "POST",
+      headers: { "cf-access-jwt-assertion": jwt, "content-type": "application/json" },
+      body: JSON.stringify({ content: "Inferred:Automated script prefers dark logs.", type: "note" }),
+    });
+    const scriptRes2 = await worker.fetch(req2, scriptEnv, { waitUntil() {}, passThroughOnException() {} } as any);
+    expect(scriptRes2.status).toBe(200);
+    const scriptMem2 = (await scriptRes2.json()) as { id: string };
+    expect((await w.h.vault.getMemory(scriptMem2.id))?.provenance).toBe("inferred");
+
+    const req3 = new Request("https://memory.example.com/api/memories", {
+      method: "POST",
+      headers: { "cf-access-jwt-assertion": jwt, "content-type": "application/json" },
+      body: JSON.stringify({ content: "Service write with malformed boolean string.", type: "note", owner_requested: "false" }),
+    });
+    const scriptRes3 = await worker.fetch(req3, scriptEnv, { waitUntil() {}, passThroughOnException() {} } as any);
+    expect(scriptRes3.status).toBe(200);
+    const scriptMem3 = (await scriptRes3.json()) as { id: string };
+    expect((await w.h.vault.getMemory(scriptMem3.id))?.provenance).toBeNull();
+  });
+
+  it("documents --after and --before in scripts/fm.mjs usage and fails fast on missing query or missing flag value", () => {
+    const r = spawnSync(process.execPath, ["scripts/fm.mjs", "--json", "recall", "--after", "2026-10-01", "--before", "2026-10-31"], {
+      env: { ...process.env, FM_URL: "http://127.0.0.1:8787" },
+      encoding: "utf8",
+    });
+    expect(r.status).toBe(1);
+    const parsed = JSON.parse(String(r.stdout || r.stderr || ""));
+    expect(parsed.ok).toBe(false);
+    expect(parsed.error).toContain("--after YYYY-MM-DD");
+    expect(parsed.error).toContain("--before YYYY-MM-DD");
+
+    // #21: missing --after value must fail fast instead of silently running an unrestricted recall
+    const missingVal = spawnSync(process.execPath, ["scripts/fm.mjs", "--json", "recall", "decisions", "--after"], {
+      env: { ...process.env, FM_URL: "http://127.0.0.1:8787" },
+      encoding: "utf8",
+    });
+    expect(missingVal.status).toBe(1);
+    expect(JSON.parse(String(missingVal.stdout || missingVal.stderr || "")).error).toContain("--after requires a YYYY-MM-DD value");
   });
 });

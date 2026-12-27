@@ -1,4 +1,4 @@
-// Recall scoring, FTS query sanitization, vector math, near-duplicate detection, and Clef relevance/conflict prompts.
+import { corroborationBoost } from "./core";
 
 /** Words too common to carry meaning in a keyword search ("what URL is it served at"). */
 const STOPWORDS = new Set((
@@ -7,15 +7,27 @@ const STOPWORDS = new Set((
   "when where which who whom why will with would you your about tell know"
 ).split(" "));
 
+/** Generic temporal-browsing verbs/nouns that carry no topical subject on their own in dated queries. */
+const TEMPORAL_GENERIC_WORDS = new Set((
+  "happen happened happening happens decide decided deciding decision decisions change changed changes " +
+  "event events thing things stuff anything everything update updates updated discuss discussed mention mentioned " +
+  "note noted notes log logged remember remembered"
+).split(" "));
+
 /**
  * Turn arbitrary user text into a safe FTS5 MATCH expression: quoted terms joined with OR,
- * stopwords dropped (unless nothing else is left). Returns null when there is nothing searchable.
+ * stopwords dropped (unless nothing else is left and `strict` is false). Returns null when nothing is searchable.
  */
-export function sanitizeFtsQuery(q: string, maxTerms = 16): string | null {
+export function sanitizeFtsQuery(
+  q: string,
+  maxTerms = 16,
+  opts: { strict?: boolean; dropTemporalGeneric?: boolean } = {},
+): string | null {
   const terms = (q.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter(
     (t) => t.length >= 2 || /\p{N}/u.test(t),
   );
-  const content = terms.filter((t) => !STOPWORDS.has(t));
+  const content = terms.filter((t) => !STOPWORDS.has(t) && (!opts.dropTemporalGeneric || !TEMPORAL_GENERIC_WORDS.has(t)));
+  if (opts.strict && !content.length) return null;
   const uniq = [...new Set(content.length ? content : terms)].slice(0, maxTerms);
   if (!uniq.length) return null;
   return uniq.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
@@ -45,6 +57,8 @@ export interface RecallSignals {
   /** Outcome feedback counts (asymmetric 4:1 penalty when harmful > helpful/4). */
   helpfulCount?: number;
   harmfulCount?: number;
+  /** Distinct corroborated sightings (tiny bounded log tie-breaker). */
+  seenCount?: number | null;
 }
 
 /**
@@ -71,7 +85,9 @@ export function scoreRecallHit(h: RecallSignals, nowMs = Date.now()): number {
   const ageDays = Math.max(0, (nowMs - h.updatedAtMs) / 86_400_000);
   const status = h.status === "active" ? ACTIVE_BONUS : h.status === "proposed" ? 0 : -OTHER_STATUS_PENALTY;
   const penalty = outcomePenalty(h.helpfulCount, h.harmfulCount);
-  return Math.max(0, SEMANTIC_WEIGHT * sem + KEYWORD_WEIGHT * kw + status + RECENCY_BONUS * Math.exp(-ageDays / 180) + (h.inArea ? AREA_BONUS : 0) - penalty);
+  const boost = corroborationBoost(h.seenCount);
+  const positive = Math.min(1, SEMANTIC_WEIGHT * sem + KEYWORD_WEIGHT * kw + status + RECENCY_BONUS * Math.exp(-ageDays / 180) + (h.inArea ? AREA_BONUS : 0) + boost);
+  return Math.max(0, positive - penalty);
 }
 
 /** bm25 values (lower = better, typically negative) -> strength in (0, 1] relative to the best one. */
@@ -81,6 +97,183 @@ export function keywordStrengths(rows: { id: string; bm25: number }[]): Map<stri
   const best = Math.min(...rows.map((r) => r.bm25));
   for (const r of rows) out.set(r.id, best < 0 && r.bm25 < 0 ? r.bm25 / best : 1 / (1 + rows.indexOf(r)));
   return out;
+}
+
+/** Inverse document frequency weight for an entity tag: log((N + 1) / (df + 1)). */
+export function tagIdfWeight(df: number, totalLive: number): number {
+  if (df <= 0 || totalLive <= 0) return 0;
+  return Math.log((totalLive + 1) / (df + 1));
+}
+
+/** Minimum IDF weight required for tag-expanded candidates in non-judged fallback mode (when liveCount >= 10). */
+export const MIN_NON_JUDGED_TAG_IDF = 0.9;
+export const RRF_K = 30;
+
+export interface ShortlistInput {
+  semanticIds: string[];
+  keywordIds: string[];
+  temporalIds: string[];
+  tagIds: string[];
+  maxTotal?: number;
+  maxSemanticReserve?: number;
+  maxTemporalReserve?: number;
+  maxTagReserve?: number;
+  rrfK?: number;
+}
+
+/**
+ * Deterministic RRF shortlist selection for judged recall (R6):
+ * 1. Computes RRF across all four arms (deduplicating per arm).
+ * 2. Preserves top `maxSemanticReserve` (30) loose semantic candidates (paraphrase recovery).
+ * 3. Guarantees representation of top `maxTemporalReserve` (10) temporal & `maxTagReserve` (10) tag hits
+ *    (already-included overlapping candidates satisfy the guarantee, recycling unused slots).
+ * 4. Fills remaining slots up to `maxTotal` (60) in global RRF order with deterministic tie-breaking.
+ */
+export function selectJudgedShortlist(input: ShortlistInput): { ids: string[]; rrfScores: Map<string, number> } {
+  const maxTotal = input.maxTotal ?? CLEF_MAX;
+  const maxSem = input.maxSemanticReserve ?? CLEF_SEMANTIC_CANDIDATES;
+  const maxTemp = input.maxTemporalReserve ?? 10;
+  const maxTag = input.maxTagReserve ?? 10;
+  const k = input.rrfK ?? RRF_K;
+
+  const dedupe = (arr: string[]) => [...new Set(arr)];
+  const sem = dedupe(input.semanticIds);
+  const kw = dedupe(input.keywordIds);
+  const temp = dedupe(input.temporalIds);
+  const tag = dedupe(input.tagIds);
+
+  const rrfScores = new Map<string, number>();
+  const bestRank = new Map<string, number>();
+  const addArm = (list: string[], weight = 1) => {
+    list.forEach((id, idx) => {
+      const rank = idx + 1;
+      rrfScores.set(id, (rrfScores.get(id) ?? 0) + weight / (k + rank));
+      const prev = bestRank.get(id);
+      if (prev === undefined || rank < prev) bestRank.set(id, rank);
+    });
+  };
+  addArm(sem, 1.3);
+  addArm(kw, 1.0);
+  addArm(temp, 1.0);
+  addArm(tag, 0.9);
+
+  const chosen: string[] = [];
+  const chosenSet = new Set<string>();
+  const push = (id: string) => {
+    if (chosen.length >= maxTotal || chosenSet.has(id)) return;
+    chosenSet.add(id);
+    chosen.push(id);
+  };
+
+  // 1. Preserve top loose semantic candidates
+  for (const id of sem.slice(0, maxSem)) push(id);
+  // 2. Representation guarantee for top temporal candidates (existing overlap counts toward top 10)
+  for (const id of temp.slice(0, maxTemp)) push(id);
+  // 3. Representation guarantee for top IDF-tag candidates
+  for (const id of tag.slice(0, maxTag)) push(id);
+  // 4. Fill any remaining capacity up to maxTotal in descending RRF order
+  const remaining = [...rrfScores.keys()].filter((id) => !chosenSet.has(id)).sort((a, b) => {
+    const diff = (rrfScores.get(b) ?? 0) - (rrfScores.get(a) ?? 0);
+    if (Math.abs(diff) > 1e-12) return diff;
+    const rDiff = (bestRank.get(a) ?? 9999) - (bestRank.get(b) ?? 9999);
+    return rDiff !== 0 ? rDiff : a.localeCompare(b);
+  });
+  for (const id of remaining) {
+    if (chosen.length >= maxTotal) break;
+    push(id);
+  }
+  return { ids: chosen, rrfScores };
+}
+
+export const FUSION_WEIGHTS = {
+  semantic: 0.60,
+  keyword: 0.20,
+  temporal: 0.12,
+  tag: 0.08,
+} as const;
+
+export interface ActiveArms {
+  semantic: boolean;
+  keyword: boolean;
+  temporal: boolean;
+  tag: boolean;
+}
+
+export interface FusionSignals {
+  /** Shared across EVERY candidate in the query so normalization denominator is global. */
+  activeArms: ActiveArms;
+  minSim?: number;
+  semantic?: { similarity: number; rank: number };
+  keyword?: { strength: number; rank: number };
+  temporal?: { strength: number; rank: number };
+  tag?: { idfScore: number; rank: number };
+  status: string;
+  updatedAtMs: number;
+  inArea?: boolean;
+  helpfulCount?: number;
+  harmfulCount?: number;
+  seenCount?: number | null;
+}
+
+/**
+ * Fixed-weight strength-modulated 4-arm fusion for non-judged recall (R6):
+ * - Fixed convex arm weights (sum = 1.0, scaled into [0, 0.84]) so adding a peripheral arm elsewhere in
+ *   a query never alters the denominator or reorders existing matches, and keyword-only matches never
+ *   amplify BM25 noise past AREA_BONUS (0.10) or RECENCY_BONUS (0.01).
+ * - Semantic blends cosine magnitude with rank so strong cosine hits outrank weak rank-adjacent hits.
+ * - Keyword uses relative BM25 magnitude directly so tied BM25 hits fall through cleanly to recency/area.
+ * - Max base (0.84) + max positive modifiers (0.155) = 0.995 <= 1.0, preserving full harmful penalties without clamping.
+ */
+export function scoreFusionHit(h: FusionSignals, nowMs = Date.now()): {
+  score: number; base: number; boost: number; penalty: number;
+  contributions: { semantic?: number; keyword?: number; temporal?: number; tag?: number };
+} {
+  const k = RRF_K;
+  const minSim = h.minSim ?? MIN_SEMANTIC_SIM;
+  const denom = Math.max(0.05, 1 - minSim);
+  const BASE_SCALE = 0.84;
+
+  let weighted = 0;
+  const contributions: { semantic?: number; keyword?: number; temporal?: number; tag?: number } = {};
+  if (h.activeArms.semantic && h.semantic) {
+    const semNorm = Math.min(Math.max((h.semantic.similarity - minSim) / denom, 0), 1);
+    const rankFactor = k / (k + Math.max(1, h.semantic.rank) - 1);
+    const w = FUSION_WEIGHTS.semantic * semNorm * (0.65 + 0.35 * rankFactor);
+    weighted += w;
+    contributions.semantic = Number((w * BASE_SCALE).toFixed(4));
+  }
+  if (h.activeArms.keyword && h.keyword) {
+    const kwNorm = Math.min(Math.max(h.keyword.strength, 0), 1);
+    const w = FUSION_WEIGHTS.keyword * kwNorm;
+    weighted += w;
+    contributions.keyword = Number((w * BASE_SCALE).toFixed(4));
+  }
+  if (h.activeArms.temporal && h.temporal) {
+    const tNorm = Math.min(Math.max(h.temporal.strength, 0.25), 1);
+    const rankFactor = k / (k + Math.max(1, h.temporal.rank) - 1);
+    const w = FUSION_WEIGHTS.temporal * tNorm * rankFactor;
+    weighted += w;
+    contributions.temporal = Number((w * BASE_SCALE).toFixed(4));
+  }
+  if (h.activeArms.tag && h.tag) {
+    const tagNorm = Math.min(Math.max(h.tag.idfScore / 3.0, 0), 1);
+    const rankFactor = k / (k + Math.max(1, h.tag.rank) - 1);
+    const w = FUSION_WEIGHTS.tag * tagNorm * rankFactor;
+    weighted += w;
+    contributions.tag = Number((w * BASE_SCALE).toFixed(4));
+  }
+
+  const base = Math.min(1, weighted) * BASE_SCALE;
+  const ageDays = Math.max(0, (nowMs - h.updatedAtMs) / 86_400_000);
+  const statusMod = h.status === "active" ? ACTIVE_BONUS : h.status === "proposed" ? 0 : -OTHER_STATUS_PENALTY;
+  const recency = RECENCY_BONUS * Math.exp(-ageDays / 180);
+  const areaMod = h.inArea ? AREA_BONUS : 0;
+  const boost = corroborationBoost(h.seenCount);
+  const penalty = outcomePenalty(h.helpfulCount, h.harmfulCount);
+
+  const positive = Math.max(0, base + statusMod + recency + areaMod + boost);
+  const score = Math.max(0, positive - penalty);
+  return { score, base, boost, penalty, contributions };
 }
 
 /** Cosine similarity of two equal-length vectors (0 when either is zero/mismatched). */

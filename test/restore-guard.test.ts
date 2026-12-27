@@ -86,4 +86,23 @@ describe("restore non-empty guard covers every owner table it deletes", () => {
       "Only derived queues (memory_tags, jobs, merge_checked) and logs that a new vault already has or that must not block restore (guide_history, audit) belong here.",
     ].join(" ")).toEqual(["memory_tags", "guide_history", "audit", "jobs", "merge_checked"]);
   });
+
+  it("clears memory_corroborations on replace=1 and rolls back cleanly on a failing restore", async () => {
+    const bak = await emptyBackup();
+    const dst = createVault({ approvalMode: "auto" });
+    const m = await dst.vault.remember({ content: "Sam prefers dark roast coffee.", type: "preference", actor: "ui" });
+    await dst.vault.remember({ content: "Sam prefers dark roast coffee.", type: "preference", actor: "mcp:a", sourceIdentity: "oauth:a" });
+    expect(dst.db.prepare(`SELECT COUNT(*) AS n FROM memory_corroborations`).get()).toEqual({ n: 2 });
+
+    // Failing restore (corrupt backup) rolls back and leaves prior ledger intact
+    const badBak = { ...bak, memories: [{ id: "mem_bad", content: "x", status: "bogus_status" }] };
+    const failed = await dst.vault.restore(badBak, { replace: true });
+    expect(failed.ok).toBe(false);
+    expect(dst.db.prepare(`SELECT COUNT(*) AS n FROM memory_corroborations WHERE memory_id = ?`).get(m.id)).toEqual({ n: 2 });
+
+    // Valid replace=1 clears prior memory_corroborations completely
+    const ok = await dst.vault.restore(bak, { replace: true });
+    expect(ok.ok).toBe(true);
+    expect(dst.db.prepare(`SELECT COUNT(*) AS n FROM memory_corroborations`).get()).toEqual({ n: 0 });
+  });
 });

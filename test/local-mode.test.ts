@@ -296,4 +296,109 @@ describe("MemoryVault end-to-end in 100% local mode (SQLite vectors + local Open
     const rDiff = await localDiff.restore(cloudSnap, { replace: true });
     expect(rDiff).toMatchObject({ ok: true, reembed: 1 });
   });
+
+  it("maintains retrieval parity across llm, reranker, off, and timeout fallback with <=1 query embedding, and preserves dates + ledger on cross-model restore", async () => {
+    const vecFor = (text: string): number[] => {
+      const t = text.toLowerCase();
+      if (t.includes("macbook") || t.includes("laptop")) return [1, 0, 0, 0];
+      if (t.includes("october") || t.includes("monitor")) return [0, 1, 0, 0];
+      return [0, 0, 1, 0];
+    };
+
+    const runBackend = async (mode: "llm" | "reranker" | "off" | "timeout") => {
+      let embedCalls = 0;
+      let judgeCalls = 0;
+      vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (u.endsWith("/embeddings")) {
+          embedCalls++;
+          const inputs: string[] = body.input;
+          return new Response(JSON.stringify({ data: inputs.map((t, index) => ({ index, embedding: vecFor(t) })) }));
+        }
+        if (u.endsWith("/rerank")) {
+          judgeCalls++;
+          if (mode === "timeout") throw new Error("reranker timed out");
+          const docs: string[] = body.documents;
+          // Partial results (omit unrelated indices) with raw logits to verify sigmoid + partial mapping
+          const results = docs
+            .map((d, index) => ({ index, relevance_score: d.toLowerCase().includes("macbook") ? 4.2 : -5.0 }))
+            .filter((r) => r.relevance_score > 0);
+          return new Response(JSON.stringify({ results }));
+        }
+        const prompt: string = body.messages?.[0]?.content ?? "";
+        if (prompt.includes("Rate how much each memory helps answer the question")) {
+          judgeCalls++;
+          if (mode === "timeout") throw new Error("llm judge timed out");
+          const scores: Record<string, number> = {};
+          for (const line of prompt.split("\n")) {
+            const m = line.match(/^(m\d+):\s*(.+)$/);
+            if (m) scores[m[1]] = m[2].toLowerCase().includes("macbook") ? 0.94 : 0.04;
+          }
+          return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(scores) } }] }));
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"verdict":"keep"}' } }] }));
+      });
+
+      const envOverrides: Partial<Env> =
+        mode === "reranker" || mode === "timeout"
+          ? { JUDGE_BACKEND: "reranker", JUDGE_BASE_URL: "http://127.0.0.1:8081/v1", JUDGE_MODEL: "bge-reranker-v2-m3" }
+          : { JUDGE_BACKEND: mode };
+      const vault = makeLocalVault(envOverrides);
+      await vault.setApprovalMode("auto", "ui");
+      const m1 = await vault.remember({
+        content: "Nathan bought a MacBook Pro M4 Max on 2026-10-10.",
+        type: "fact",
+        actor: "ui",
+      });
+      await vault.remember({
+        content: "Nathan bought a MacBook Pro M4 Max on 2026-10-10.",
+        type: "fact",
+        actor: "mcp:app1",
+        sourceIdentity: "oauth:app1",
+      });
+      await vault.remember({
+        content: "Nathan drinks cortados in the morning.",
+        type: "fact",
+        actor: "ui",
+      });
+
+      embedCalls = 0;
+      judgeCalls = 0;
+      const res = (await vault.recall({
+        query: "what laptop did Nathan buy in October 2026?",
+        after: "2026-10-01",
+        before: "2026-10-31",
+        complete: true,
+        explain: true,
+      })) as any;
+      return { vault, m1Id: m1.id!, res, embedCalls, judgeCalls };
+    };
+
+    const rLlm = await runBackend("llm");
+    const rRerank = await runBackend("reranker");
+    const rOff = await runBackend("off");
+    const rTimeout = await runBackend("timeout");
+
+    // All four modes return the MacBook memory #1 with <= 1 query embedding call
+    for (const [label, run] of [["llm", rLlm], ["reranker", rRerank], ["off", rOff], ["timeout", rTimeout]] as const) {
+      expect(run.res.results[0]?.id, label).toBe(run.m1Id);
+      expect(run.embedCalls, `${label} embedCalls`).toBeLessThanOrEqual(1);
+    }
+    expect(rLlm.res.judged).toBe(true);
+    expect(rRerank.res.judged).toBe(true);
+    expect(rOff.res.judged).toBeUndefined();
+    expect(rOff.judgeCalls).toBe(0);
+    expect(rTimeout.res.judged).toBeUndefined();
+    expect(rTimeout.res.results[0]?.why?.scoring_strategy).toBe("fusion");
+
+    // Cross-model restore preserves event_start/event_end and corroboration ledger while queuing re-embed
+    const snap = await rLlm.vault.backup();
+    const restoredVault = makeLocalVault({ EMBED_MODEL: "other-embed-model" });
+    const restored = await restoredVault.restore(snap, { replace: true });
+    expect(restored).toMatchObject({ ok: true, reembed: 2 });
+    const mem = await restoredVault.getMemory(rLlm.m1Id);
+    expect(mem).toMatchObject({ event_start: "2026-10-10", event_end: "2026-10-10", seen_count: 2 });
+    expect(mem?.last_seen_at).toBeTruthy();
+  });
 });

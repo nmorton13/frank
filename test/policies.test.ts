@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { listKnownTags } from "../src/vault/tagging";
-import { createVault } from "./support/vault-harness";
+import { createVault, vectorNear } from "./support/vault-harness";
 import { createWorker } from "./support/worker-harness";
 
 async function mcpRpc(w: ReturnType<typeof createWorker>, token: string, method: string, params: Record<string, unknown> = {}) {
@@ -682,5 +682,303 @@ describe("private areas and per-app OAuth grant policies", () => {
     expect(merged.ok).toBe(true);
     const polAfterMerge = await w.h.vault.getGrantPolicy(roGrant.grant_id);
     expect(polAfterMerge?.allowed_private_areas).toEqual([]);
+  });
+
+  it("blocks propose_only apps from corroborating active memories directly or via log_session, and keys dedupe by stable clientId", async () => {
+    const w = createWorker();
+    await w.h.vault.setApprovalMode("auto", "ui");
+    const pub = await w.h.vault.remember({ content: "Sam builds Frank in TypeScript.", type: "fact", actor: "ui", status: "active" });
+    const id = pub.id!;
+
+    // Connect a propose_only app
+    const propApp = await w.connect("Propose App");
+    await w.api(`/oauth/grants/${encodeURIComponent(propApp.grantId)}/policy`, "PUT", { write_mode: "propose_only" });
+
+    // Direct duplicate from propose_only must NOT bump seen_count
+    const dupRes = await callTool(w, propApp.access, "remember", { content: "Sam builds Frank in TypeScript.", type: "fact" });
+    expect(dupRes.duplicate).toBe(true);
+    expect(w.h.evidenceOf(id).mem.seen_count).toBe(1);
+
+    // Session logged by propose_only gets allow_corroboration = 0 and must NOT bump active memory
+    w.h.state.digest = () => JSON.stringify([{ content: "Sam builds Frank in TypeScript.", type: "fact", provenance: "explicit_user", score: 6 }]);
+    const sessRes = await callTool(w, propApp.access, "log_session", { content: "Confirmed TypeScript" });
+    expect(sessRes.ok).toBe(true);
+    w.h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+    w.h.makeSessionDigestJobsDue();
+    await w.h.vault.alarm();
+    expect(w.h.evidenceOf(id).mem.seen_count).toBe(1);
+
+    // Default app corroborates once; renaming its display_name cannot grant a second same-day corroboration (stable clientId!)
+    const defApp = await w.connect("Claude Desktop");
+    const r1 = await callTool(w, defApp.access, "remember", { content: "Sam builds Frank in TypeScript.", type: "fact" });
+    expect(r1.corroborated).toBe(true);
+    expect(w.h.evidenceOf(id).mem.seen_count).toBe(2);
+
+    await w.api(`/oauth/grants/${encodeURIComponent(defApp.grantId)}/policy`, "PUT", { display_name: "Claude Renamed" });
+
+    const r2 = await callTool(w, defApp.access, "remember", { content: "Sam builds Frank in TypeScript.", type: "fact" });
+    expect(r2.corroborated).toBe(false);
+    expect(w.h.evidenceOf(id).mem.seen_count).toBe(2);
+  });
+
+  it("prevents private corroborations from leaking into public approval twins and scrubs similar_content", async () => {
+    const w = createWorker();
+    await w.h.vault.setApprovalMode("review", "ui");
+    await w.api("/areas", "POST", { name: "health", private: true });
+    await w.api("/areas", "POST", { name: "work", private: false });
+
+    const pub = await w.h.vault.remember({ content: "Sam walks 10k steps daily.", type: "fact", area: "work", actor: "ui", status: "active" });
+    // Manually insert a proposed twin in private area with corroboration
+    const hash = (await import("../src/helpers")).contentHash;
+    const hVal = await hash("Sam walks 10k steps daily.");
+    const nowIso = new Date().toISOString();
+    w.h.db.prepare(
+      `INSERT INTO memories(id, content, type, status, content_hash, area, area_source, created_at, updated_at, seen_count)
+       VALUES ('mem_priv_twin', 'Sam walks 10k steps daily.', 'fact', 'proposed', ?, 'health', 'owner', ?, ?, 1)`,
+    ).run(hVal, nowIso, nowIso);
+    w.h.db.prepare(
+      `INSERT INTO memory_corroborations(memory_id, source_key, source_kind, seen_at) VALUES ('mem_priv_twin', 'session:priv_sess', 'session', ?)`,
+    ).run(nowIso);
+
+    await w.h.vault.approve("mem_priv_twin", "ui");
+    // Public twin must NOT inherit private corroboration
+    expect(w.h.evidenceOf(pub.id!).keys).not.toContain("session:priv_sess");
+    expect(w.h.evidenceOf(pub.id!).mem.seen_count).toBe(1);
+
+    // Hidden link scrubbing clears similar_content and similar_status too
+    const privRow = await w.h.vault.remember({ content: "Secret medical appointment details.", type: "fact", area: "health", actor: "ui", status: "active" });
+    w.h.db.prepare(`UPDATE memories SET similar_to = ? WHERE id = ?`).run(privRow.id, pub.id);
+    const listed = await w.h.vault.listMemories({ excludeAreas: ["health"] });
+    const pubListed = listed.memories.find((m) => m.id === pub.id)!;
+    expect(pubListed.similar_to).toBeNull();
+    expect(pubListed.similar_content).toBeNull();
+    expect(pubListed.similar_status).toBeNull();
+  });
+
+  it("Must-Not-Skip #2: private-area adversarial dominance across all 4 arms produces identical restricted output and zero judge leakage", async () => {
+    const runScenario = async (withPrivateCorpus: boolean) => {
+      const w = createWorker();
+      await w.h.vault.setApprovalMode("auto", "ui");
+      await w.api("/areas", "POST", { name: "health", private: true });
+      await w.api("/areas", "POST", { name: "work", private: false });
+
+      const q = "cardio protocol checkup in October 2026";
+      const qVec = w.h.embeddingOf(q);
+
+      // 1 weaker public answer in "work"
+      const pubContent = "Work wellness benefit covers annual cardio protocol screening.";
+      w.h.embedAs(pubContent, vectorNear(qVec, 0.72, "pub_cardio"));
+      const pub = await w.h.vault.remember({
+        content: pubContent,
+        type: "fact",
+        area: "work",
+        source_date: "2026-10-10",
+        actor: "ui",
+      });
+      w.h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'cardio-protocol')`).run(pub.id);
+
+      let firstPrivateId: string | null = null;
+      if (withPrivateCorpus) {
+        // 105 dominant private memories in "health" across all 4 arms:
+        // higher cosine (0.97), exact keywords, exact Oct 2026 dates, dominant tag "cardio-protocol"
+        for (let i = 0; i < 105; i++) {
+          const privContent = `PRIVATE_CARDIO_RECORD_${i}: cardio protocol checkup in October 2026 blood panel result ${i}.`;
+          w.h.embedAs(privContent, vectorNear(qVec, 0.97, `priv_cardio_${i}`));
+          const p = await w.h.vault.remember({
+            content: privContent,
+            type: "fact",
+            area: "health",
+            source_date: `2026-10-${String((i % 28) + 1).padStart(2, "0")}`,
+            actor: "ui",
+          });
+          if (!firstPrivateId) firstPrivateId = p.id!;
+          w.h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'cardio-protocol')`).run(p.id);
+        }
+        // Link public memory to a private memory via similar_to
+        w.h.db.prepare(`UPDATE memories SET similar_to = ? WHERE id = ?`).run(firstPrivateId, pub.id);
+      }
+
+      const judgedPayloads: string[] = [];
+      w.h.state.clef = (state) => {
+        const mems = state.memories as Record<string, string>;
+        judgedPayloads.push(...Object.values(mems));
+        return Object.fromEntries(
+          Object.entries(mems).map(([k, txt]) => [k, txt.includes("cardio protocol") ? 0.93 : 0.05]),
+        );
+      };
+
+      const restricted = await w.connect("Restricted App");
+      const allowed = await w.connect("Allowed App");
+      await w.api(`/oauth/grants/${encodeURIComponent(allowed.grantId)}/policy`, "PUT", {
+        allowed_private_areas: ["health"],
+      });
+
+      const restrictedRes = await callTool(w, restricted.access, "recall", { query: q });
+      const restrictedJudged = [...judgedPayloads];
+
+      // Also test hard-filtered recall for restricted app
+      const restrictedFiltered = await callTool(w, restricted.access, "recall", {
+        query: q,
+        after: "2026-10-01",
+        before: "2026-10-31",
+      });
+
+      // Authorized control caller MUST see private results when present
+      judgedPayloads.length = 0;
+      const allowedRes = await callTool(w, allowed.access, "recall", { query: q });
+
+      return {
+        pubId: pub.id!,
+        restrictedIds: (restrictedRes.results as any[]).map((m) => m.content),
+        restrictedFilteredIds: (restrictedFiltered.results as any[]).map((m) => m.content),
+        restrictedRaw: JSON.stringify(restrictedRes),
+        restrictedJudged,
+        allowedRaw: JSON.stringify(allowedRes),
+      };
+    };
+
+    const baseline = await runScenario(false);
+    const adversarial = await runScenario(true);
+
+    // Noninterference: restricted caller gets identical results with or without the 105-row private corpus
+    expect(adversarial.restrictedIds).toEqual(baseline.restrictedIds);
+    expect(adversarial.restrictedFilteredIds).toEqual(baseline.restrictedFilteredIds);
+    expect(adversarial.restrictedIds).toContain("Work wellness benefit covers annual cardio protocol screening.");
+    // Zero private content reached the judge payload or response
+    expect(adversarial.restrictedRaw).not.toContain("PRIVATE_CARDIO_RECORD");
+    expect(adversarial.restrictedJudged.some((t) => t.includes("PRIVATE_CARDIO_RECORD"))).toBe(false);
+    // Authorized control caller sees private corpus
+    expect(adversarial.allowedRaw).toContain("PRIVATE_CARDIO_RECORD");
+  });
+
+  it("handles >100 excluded areas safely via json_each without hitting the 100-bind-param SQLite limit", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const excluded: string[] = [];
+    for (let i = 0; i < 105; i++) {
+      const name = `priv-area-${i}`;
+      excluded.push(name);
+      await h.vault.createArea({ name, private: true }, "ui");
+    }
+    await h.vault.createArea({ name: "public-area", private: false }, "ui");
+    const pub = await h.vault.remember({
+      content: "Public deployment guide for Cloudflare Workers in October 2026.",
+      type: "fact",
+      area: "public-area",
+      source_date: "2026-10-12",
+      actor: "ui",
+    });
+    const priv = await h.vault.remember({
+      content: "Private deployment guide for Cloudflare Workers in October 2026.",
+      type: "fact",
+      area: "priv-area-0",
+      source_date: "2026-10-12",
+      actor: "ui",
+    });
+    h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'cloudflare')`).run(pub.id);
+    h.db.prepare(`INSERT OR IGNORE INTO memory_tags(memory_id, tag) VALUES (?, 'cloudflare')`).run(priv.id);
+
+    // All three paths must succeed without throwing "too many SQL variables (> 100)"
+    const listed = await h.vault.listMemories({ excludeAreas: excluded });
+    expect(listed.memories.map((m) => m.id)).toEqual([pub.id]);
+
+    const recalled = await h.vault.recall({ query: "Cloudflare Workers in October 2026", excludeAreas: excluded });
+    expect(recalled.results.map((m) => m.id)).toEqual([pub.id]);
+
+    const filtered = await h.vault.recall({
+      query: "Cloudflare Workers",
+      after: "2026-10-01",
+      before: "2026-10-31",
+      excludeAreas: excluded,
+    });
+    expect(filtered.results.map((m) => m.id)).toEqual([pub.id]);
+  });
+
+  it("Codex P1 #1/#3/#8/#14/#2: re-resolves policy across async awaits, isolates cloud semantic & BM25, guards approval twins, and blocks review-mode corroboration", async () => {
+    const w = createWorker();
+    await w.h.vault.setApprovalMode("auto", "ui");
+    await w.api("/areas", "POST", { name: "health", private: true });
+    await w.api("/areas", "POST", { name: "office-ops", private: false });
+
+    const restricted = await w.connect("Restricted App");
+
+    // #1: Move memory to private area WHILE recall embedding is in-flight -> restricted caller sees ZERO leakage
+    const target = await w.h.vault.remember({
+      content: "Annual physical lab result hemoglobin 14.5.",
+      type: "fact",
+      area: "office-ops",
+      actor: "ui",
+    });
+    const paused = w.h.pauseNextEmbed();
+    const pendingRecall = callTool(w, restricted.access, "recall", { query: "hemoglobin lab result" });
+    await paused.reached;
+    await w.h.vault.setMemoryArea(target.id!, "health", "ui");
+    paused.release();
+    const raceRes = await pendingRecall;
+    expect(JSON.stringify(raceRes)).not.toContain("hemoglobin");
+
+    // #8 & #14: Cloud semantic retrieval (older weak public match behind >100 strong private rows) + visibility-scoped BM25
+    const q = "quarterly server audit";
+    const qVec = w.h.embeddingOf(q);
+    const oldPubContent = "Legacy data center checklist uses alpha token verification.";
+    w.h.embedAs(oldPubContent, vectorNear(qVec, 0.71, "old_pub_sem"));
+    const oldPub = await w.h.vault.remember({ content: oldPubContent, type: "fact", area: "office-ops", actor: "ui" });
+    // Age oldPub outside the 30-min fresh overlay window so Vectorize topK:100 alone would miss it!
+    w.h.db.prepare(`UPDATE memories SET updated_at = '2025-01-01T00:00:00.000Z' WHERE id = ?`).run(oldPub.id);
+
+    const betaPub = await w.h.vault.remember({ content: "Legacy data center checklist uses beta token verification.", type: "fact", area: "office-ops", actor: "ui" });
+    w.h.db.prepare(`UPDATE memories SET updated_at = '2025-01-02T00:00:00.000Z' WHERE id = ?`).run(betaPub.id);
+
+    // Measure baseline restricted keyword order for "alpha beta" before private corpus
+    const kwBase = await w.h.vault.recall({ query: "alpha beta", excludeAreas: ["health"] });
+    const baseOrder = kwBase.results.map((m) => m.id);
+
+    // Seed 105 private rows with higher cosine (0.98) AND repeating "alpha"
+    for (let i = 0; i < 105; i++) {
+      const c = `PRIVATE_AUDIT_${i}: quarterly server audit alpha alpha note ${i}.`;
+      w.h.embedAs(c, vectorNear(qVec, 0.98, `priv_audit_${i}`));
+      await w.h.vault.remember({ content: c, type: "fact", area: "health", actor: "ui" });
+    }
+    const restrictedSem = await w.h.vault.recall({ query: q, excludeAreas: ["health"] });
+    expect(restrictedSem.results.map((m) => m.id)).toContain(oldPub.id);
+    expect(JSON.stringify(restrictedSem)).not.toContain("PRIVATE_AUDIT");
+
+    const kwAfter = await w.h.vault.recall({ query: "alpha beta", excludeAreas: ["health"] });
+    expect(kwAfter.results.map((m) => m.id)).toEqual(baseOrder);
+
+    // #3: Approval twin requires exact area match: private active X + public proposal superseding public Y must NOT destroy Y into X
+    const privX = await w.h.vault.remember({ content: "Uses hardware security key for logins.", type: "fact", area: "health", actor: "ui" });
+    const pubY = await w.h.vault.remember({ content: "Uses SMS for logins.", type: "fact", area: "office-ops", actor: "ui" });
+    await w.h.vault.setApprovalMode("review", "ui");
+    const prop = await w.h.vault.remember({
+      content: "Uses hardware security key for logins.",
+      type: "fact",
+      area: "office-ops",
+      supersedes: pubY.id,
+      status: "proposed",
+      actor: "ui",
+    });
+    expect(prop.ok).toBe(true);
+    const approved = await w.h.vault.approve(prop.id!, "ui");
+    expect(approved.ok).toBe(true);
+    expect((approved as any).merged_into).toBeUndefined();
+    const pubNow = await w.h.vault.getMemory(prop.id!);
+    expect(pubNow?.status).toBe("active");
+    expect(pubNow?.area).toBe("office-ops");
+    expect((await w.h.vault.getMemory(privX.id!))?.area).toBe("health");
+
+    // #2: In review mode, default app bulk_remember, log_session, and remember must NOT corroborate active memories
+    const bulkDup = await callTool(w, restricted.access, "bulk_remember", {
+      items: [{ content: "Uses hardware security key for logins.", type: "fact" }],
+      source: "review-mode-dup",
+    });
+    expect(bulkDup.corroborated).toBe(0);
+    expect(w.h.evidenceOf(prop.id!).mem.seen_count).toBe(1);
+
+    const remDup = await callTool(w, restricted.access, "remember", {
+      content: "Uses hardware security key for logins.",
+      type: "fact",
+    });
+    expect(remDup.corroborated).toBeUndefined();
+    expect(w.h.evidenceOf(prop.id!).mem.seen_count).toBe(1);
   });
 });
