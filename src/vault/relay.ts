@@ -110,6 +110,20 @@ export function recordMemoryChange(
   );
 }
 
+/**
+ * DO SQLite populates `rowsWritten` only after the cursor is consumed, and the count includes
+ * index writes (so a 1-row UPDATE is often > 1). The Node harness reports SQLite `changes()`.
+ * Callers that target a primary key should treat any positive count as success.
+ */
+function sqlChanges(cursor: SqlStorageCursor<Record<string, SqlStorageValue>>): number {
+  cursor.toArray();
+  return Number(cursor.rowsWritten ?? 0);
+}
+
+function wroteRow(cursor: SqlStorageCursor<Record<string, SqlStorageValue>>): boolean {
+  return sqlChanges(cursor) > 0;
+}
+
 function parseJsonList(raw: unknown): string[] {
   if (typeof raw !== "string" || !raw) return [];
   try {
@@ -269,22 +283,31 @@ function cleanIdList(raw: unknown, max: number, label: string): { ids: string[];
 
 /** Release expired leases, then mark TTL-expired pending/open/claimed handoffs. */
 export function sweepHandoffs(sql: SqlStorage, at = now()): { leases_released: number; handoffs_expired: number } {
-  const released = sql.exec(
-    `UPDATE handoffs SET status = 'open', claimed_by = NULL, claimed_grant_id = NULL, claim_token = NULL,
-       claimed_at = NULL, lease_expires_at = NULL, updated_at = ?
-     WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
-    at, at,
-  );
-  const expired = sql.exec(
-    `UPDATE handoffs SET status = 'expired', closed_at = ?, updated_at = ?,
-       claimed_by = NULL, claimed_grant_id = NULL, claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL
-     WHERE status IN ('pending','open','claimed') AND expires_at <= ?`,
-    at, at, at,
-  );
-  return {
-    leases_released: Number((released as { rowsWritten?: number }).rowsWritten ?? 0),
-    handoffs_expired: Number((expired as { rowsWritten?: number }).rowsWritten ?? 0),
-  };
+  const leases_released = Number(sql.exec(
+    `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+    at,
+  ).one().n);
+  if (leases_released) {
+    sqlChanges(sql.exec(
+      `UPDATE handoffs SET status = 'open', claimed_by = NULL, claimed_grant_id = NULL, claim_token = NULL,
+         claimed_at = NULL, lease_expires_at = NULL, updated_at = ?
+       WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+      at, at,
+    ));
+  }
+  const handoffs_expired = Number(sql.exec(
+    `SELECT COUNT(*) AS n FROM handoffs WHERE status IN ('pending','open','claimed') AND expires_at <= ?`,
+    at,
+  ).one().n);
+  if (handoffs_expired) {
+    sqlChanges(sql.exec(
+      `UPDATE handoffs SET status = 'expired', closed_at = ?, updated_at = ?,
+         claimed_by = NULL, claimed_grant_id = NULL, claim_token = NULL, claimed_at = NULL, lease_expires_at = NULL
+       WHERE status IN ('pending','open','claimed') AND expires_at <= ?`,
+      at, at, at,
+    ));
+  }
+  return { leases_released, handoffs_expired };
 }
 
 export function cleanupRelay(sql: SqlStorage, nowMs = Date.now()): { handoffs_expired: number; changes_pruned: number; handoffs_closed_deleted: number } {
@@ -482,7 +505,7 @@ export function claimHandoff(
      WHERE id = ? AND status = 'open' AND expires_at > ?`,
     caller.actor, caller.grantId ?? null, token, t, lease, t, row.id, t,
   );
-  if (Number((cursor as { rowsWritten?: number }).rowsWritten ?? 0) !== 1) return { ok: false, error: "not available" };
+  if (!wroteRow(cursor)) return { ok: false, error: "not available" };
 
   const claimed = loadHandoff(sql, row.id);
   if (!claimed) return { ok: false, error: "not available" };
@@ -529,7 +552,7 @@ export function releaseHandoff(
       t, id, input.claim_token,
     );
   }
-  if (Number((cursor as { rowsWritten?: number }).rowsWritten ?? 0) !== 1) return { ok: false, error: "not available" };
+  if (!wroteRow(cursor)) return { ok: false, error: "not available" };
   audit(sql, "handoff_release", null, caller.actor, { id });
   return { ok: true };
 }
@@ -591,7 +614,7 @@ export function finishCompleteHandoff(
      WHERE id = ? AND status = 'claimed' AND claim_token = ? AND lease_expires_at > ?`,
     result, JSON.stringify(resultMemoryIds), t, t, id, claimToken, t,
   );
-  if (Number((cursor as { rowsWritten?: number }).rowsWritten ?? 0) !== 1) return { ok: false, error: "not available" };
+  if (!wroteRow(cursor)) return { ok: false, error: "not available" };
   audit(sql, "handoff_complete", null, caller.actor, { id, memories: resultMemoryIds.length });
   return { ok: true, id, status: "done" as const };
 }
@@ -605,7 +628,7 @@ export function approveHandoff(sql: SqlStorage, id: unknown, caller: RelayCaller
     `UPDATE handoffs SET status = 'open', updated_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?`,
     t, id.trim(), t,
   );
-  if (Number((cursor as { rowsWritten?: number }).rowsWritten ?? 0) !== 1) return { ok: false, error: "not found" };
+  if (!wroteRow(cursor)) return { ok: false, error: "not found" };
   audit(sql, "handoff_approve", null, caller.actor, { id: id.trim() });
   return { ok: true, id: id.trim(), status: "open" as const };
 }
@@ -621,7 +644,7 @@ export function cancelHandoff(sql: SqlStorage, id: unknown, caller: RelayCaller)
      WHERE id = ? AND status IN ('pending','open','claimed')`,
     t, t, id.trim(),
   );
-  if (Number((cursor as { rowsWritten?: number }).rowsWritten ?? 0) !== 1) return { ok: false, error: "not found" };
+  if (!wroteRow(cursor)) return { ok: false, error: "not found" };
   audit(sql, "handoff_cancel", null, caller.actor, { id: id.trim() });
   return { ok: true };
 }
@@ -630,7 +653,7 @@ export function deleteHandoff(sql: SqlStorage, id: unknown, caller: RelayCaller)
   if (!caller.isOwner) return { ok: false, error: "not found" };
   if (typeof id !== "string" || !id.trim()) return { ok: false, error: "not found" };
   const cursor = sql.exec(`DELETE FROM handoffs WHERE id = ?`, id.trim());
-  if (Number((cursor as { rowsWritten?: number }).rowsWritten ?? 0) !== 1) return { ok: false, error: "not found" };
+  if (!wroteRow(cursor)) return { ok: false, error: "not found" };
   audit(sql, "handoff_delete", null, caller.actor, { id: id.trim() });
   return { ok: true };
 }

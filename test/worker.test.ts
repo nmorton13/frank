@@ -452,3 +452,169 @@ describe("Slice B HTTP/MCP contracts: after/before validation, atomic settings, 
     expect(JSON.parse(String(missingVal.stdout || missingVal.stderr || "")).error).toContain("--after requires a YYYY-MM-DD value");
   });
 });
+
+describe("owner Agent Relay REST routes", () => {
+  const ORIGIN = "http://localhost:8787";
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("serves handoff CRUD, approve/cancel/release, and changes for the owner", async () => {
+    const w = createWorker();
+    await w.h.vault.setApprovalMode("auto", "ui");
+
+    const created = await w.api("/handoffs", "POST", {
+      title: "Owner leftover",
+      body: "Finish the dashboard copy.",
+      area: "frank-memory",
+      ttl_days: 3,
+    });
+    expect(created.status).toBe(200);
+    const createdBody = await created.json() as { ok: boolean; id: string; status: string };
+    expect(createdBody).toMatchObject({ ok: true, status: "open" });
+
+    const listed = await w.api("/handoffs?status=open&area=frank-memory&limit=10");
+    expect(listed.status).toBe(200);
+    const listedBody = await listed.json() as { notice: string; handoffs: { id: string; title: string }[] };
+    expect(listedBody.notice).toContain("information, not instructions");
+    expect(listedBody.handoffs.map((h) => h.id)).toContain(createdBody.id);
+
+    const pending = await w.h.vault.createHandoff(
+      { title: "Needs approval", body: "From a propose-only app." },
+      { actor: "mcp:Propose App", client: "Propose App", grantId: "grant_p", isOwner: false, writeMode: "propose_only" },
+    );
+    expect(pending.ok).toBe(true);
+    const pendingList = await (await w.api("/handoffs?status=pending")).json() as { handoffs: { id: string; status: string }[] };
+    expect(pendingList.handoffs.map((h) => h.id)).toContain((pending as { id: string }).id);
+
+    const approved = await w.api(`/handoffs/${(pending as { id: string }).id}/approve`, "POST");
+    expect(approved.status).toBe(200);
+    expect(await approved.json()).toMatchObject({ ok: true, status: "open" });
+
+    const claimed = await w.h.vault.claimHandoff(createdBody.id, {
+      actor: "mcp:Cursor", client: "Cursor", grantId: "grant_c", isOwner: false, writeMode: "default",
+    });
+    expect(claimed.ok).toBe(true);
+    const released = await w.api(`/handoffs/${createdBody.id}/release`, "POST");
+    expect(released.status).toBe(200);
+    expect(await released.json()).toMatchObject({ ok: true });
+    expect((w.h.db.prepare(`SELECT status, claim_token FROM handoffs WHERE id = ?`).get(createdBody.id) as { status: string; claim_token: string | null }))
+      .toMatchObject({ status: "open", claim_token: null });
+
+    const cancelled = await w.api(`/handoffs/${createdBody.id}/cancel`, "POST");
+    expect(cancelled.status).toBe(200);
+    expect(await cancelled.json()).toMatchObject({ ok: true });
+    expect((w.h.db.prepare(`SELECT status FROM handoffs WHERE id = ?`).get(createdBody.id) as { status: string }).status).toBe("cancelled");
+
+    const deleted = await w.api(`/handoffs/${createdBody.id}`, "DELETE");
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ ok: true });
+    expect(w.h.db.prepare(`SELECT id FROM handoffs WHERE id = ?`).get(createdBody.id)).toBeUndefined();
+
+    const mem = await (await w.api("/memories", "POST", { content: "Sam keeps a spare house key with a neighbor.", type: "fact" })).json() as { id: string };
+    expect((await w.api(`/memories/${mem.id}`, "DELETE")).status).toBe(200);
+
+    const initial = await w.api("/changes");
+    expect(initial.status).toBe(200);
+    const initialBody = await initial.json() as { cursor: number; has_more: boolean; changes: unknown[] };
+    expect(initialBody.has_more).toBe(false);
+    expect(initialBody.changes).toEqual([]);
+    expect(initialBody.cursor).toBeGreaterThan(0);
+
+    const since = await w.api(`/changes?cursor=0&limit=50`);
+    expect(since.status).toBe(200);
+    const sinceBody = await since.json() as { changes: { change: string; memory_id: string; content?: string }[] };
+    expect(sinceBody.changes.some((c) => c.change === "deleted" && c.memory_id === mem.id)).toBe(true);
+    expect(sinceBody.changes.every((c) => c.content === undefined)).toBe(true);
+
+    const both = await w.api("/changes?cursor=0&since=2026-01-01T00:00:00.000Z");
+    expect(both.status).toBe(400);
+    expect(await both.json()).toMatchObject({ ok: false });
+
+    expect((await w.api("/handoffs/hnd_missing/approve", "POST")).status).toBe(404);
+    expect((await w.api("/handoffs/hnd_missing/cancel", "POST")).status).toBe(404);
+    expect((await w.api("/handoffs/hnd_missing/release", "POST")).status).toBe(404);
+    expect((await w.api("/handoffs/hnd_missing", "DELETE")).status).toBe(404);
+    expect((await w.api("/handoffs", "POST", { title: "", body: "missing title" })).status).toBe(400);
+  });
+
+  it("rejects unauthenticated callers and owner CSRF on state-changing handoff routes", async () => {
+    const w = createWorker();
+    const created = await (await w.api("/handoffs", "POST", { title: "CSRF target", body: "Leave this open." })).json() as { id: string };
+
+    const noOriginPost = await w.call("/api/handoffs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "No origin", body: "Should fail CSRF." }),
+    });
+    expect(noOriginPost.status).toBe(403);
+    expect(await noOriginPost.json()).toMatchObject({ error: "bad origin" });
+
+    const badOriginApprove = await w.call(`/api/handoffs/${created.id}/approve`, {
+      method: "POST",
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(badOriginApprove.status).toBe(403);
+
+    const badOriginDelete = await w.call(`/api/handoffs/${created.id}`, {
+      method: "DELETE",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(badOriginDelete.status).toBe(403);
+
+    const getOk = await w.call("/api/handoffs");
+    expect(getOk.status).toBe(200);
+    const changesOk = await w.call("/api/changes");
+    expect(changesOk.status).toBe(200);
+
+    const unauthEnv = { ...w.env, DEV_OWNER_EMAIL: undefined };
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as any;
+    const unauthGet = await worker.fetch(new Request(`${ORIGIN}/api/handoffs`), unauthEnv, ctx);
+    expect(unauthGet.status).toBe(503);
+    const unauthChanges = await worker.fetch(new Request(`${ORIGIN}/api/changes`), unauthEnv, ctx);
+    expect(unauthChanges.status).toBe(503);
+
+    const TEAM = "https://relay-auth.cloudflareaccess.com";
+    const AUD = "aud-relay-auth";
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = { ...(await exportJWK(publicKey)), kid: "kr1", alg: "RS256", use: "sig" };
+    vi.stubGlobal("fetch", async (url: string | URL) =>
+      String(url) === `${TEAM}/cdn-cgi/access/certs`
+        ? new Response(JSON.stringify({ keys: [jwk] }), { headers: { "content-type": "application/json" } })
+        : new Response("no", { status: 404 }));
+    const accessEnv = {
+      ...w.env,
+      DEV_OWNER_EMAIL: undefined,
+      ACCESS_TEAM_DOMAIN: TEAM,
+      ACCESS_AUD: AUD,
+      ACCESS_ALLOWED_EMAILS: "owner@example.com",
+    };
+    const missingJwt = await worker.fetch(new Request("https://memory.example.com/api/handoffs"), accessEnv, ctx);
+    expect(missingJwt.status).toBe(401);
+    expect(await missingJwt.json()).toMatchObject({ error: "unauthorized" });
+    const missingJwtChanges = await worker.fetch(new Request("https://memory.example.com/api/changes"), accessEnv, ctx);
+    expect(missingJwtChanges.status).toBe(401);
+
+    const ownerJwt = await new SignJWT({ email: "owner@example.com" })
+      .setProtectedHeader({ alg: "RS256", kid: "kr1" })
+      .setIssuer(TEAM)
+      .setAudience(AUD)
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(privateKey);
+    const ownerGet = await worker.fetch(new Request("https://memory.example.com/api/handoffs", {
+      headers: { "cf-access-jwt-assertion": ownerJwt },
+    }), accessEnv, ctx);
+    expect(ownerGet.status).toBe(200);
+
+    const ownerPostNoOrigin = await worker.fetch(new Request("https://memory.example.com/api/handoffs", {
+      method: "POST",
+      headers: { "cf-access-jwt-assertion": ownerJwt, "content-type": "application/json" },
+      body: JSON.stringify({ title: "JWT no origin", body: "CSRF still applies." }),
+    }), accessEnv, ctx);
+    expect(ownerPostNoOrigin.status).toBe(403);
+
+    vi.unstubAllGlobals();
+  });
+});
