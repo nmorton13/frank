@@ -29,6 +29,8 @@ export const RESTORE_CLEARED_ONLY_TABLES = [
   "audit",
   "jobs",
   "merge_checked",
+  "handoffs",
+  "memory_changes",
 ] as const;
 
 /** Rewritten in place, or instance state that is not part of a vault backup. */

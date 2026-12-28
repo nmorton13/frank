@@ -39,6 +39,12 @@ import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerg
 import { recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
 import {
+  approveHandoff as doApproveHandoff, cancelHandoff as doCancelHandoff, claimHandoff as doClaimHandoff,
+  cleanupRelay, completeHandoffPrepare, createHandoff as doCreateHandoff, deleteHandoff as doDeleteHandoff,
+  finishCompleteHandoff, getChanges as doGetChanges, listHandoffs as doListHandoffs,
+  recordMemoryChange, releaseHandoff as doReleaseHandoff, sweepHandoffs, type RelayCaller,
+} from "./vault/relay";
+import {
   CONFLICTS_SQL, DiagnosticsDeps, doctorVault, ELIGIBLE_AREA_SQL, FLAGGED_SQL, healthStatus as getHealthStatus,
   repairDoctorVault, STALE_PROJECT_SQL,
 } from "./vault/diagnostics";
@@ -557,7 +563,11 @@ export class MemoryVault extends DurableObject<Env> {
   }
 
   private markSuperseded(oldId: string, byId: string, actor: string) {
+    const prev = this.sql.exec(`SELECT area, status FROM memories WHERE id = ?`, oldId).toArray()[0];
     this.sql.exec(`UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND status != 'rejected'`, now(), oldId);
+    if (prev && prev.status !== "rejected" && prev.status !== "superseded") {
+      recordMemoryChange(this.sql, oldId, "superseded", (prev.area as string | null) ?? null, { replacedBy: byId, actor });
+    }
     this.queueIndex([oldId]);
     this.audit("supersede", oldId, actor, { by: byId });
   }
@@ -723,7 +733,9 @@ export class MemoryVault extends DurableObject<Env> {
     if (!m || (excluded.size > 0 && (m.area === null ? excluded.has("general") : excluded.has(m.area)))) return { ok: false, error: "not found" };
     const actor = opts.actor ?? "agent";
     if (signal === "clear") {
+      const wasFlagged = !!(m.flagged_reason || Number(m.harmful_count ?? 0) > 0);
       this.sql.exec(`UPDATE memories SET harmful_count = 0, flagged_reason = NULL WHERE id = ?`, id);
+      if (wasFlagged) recordMemoryChange(this.sql, id, "unflagged", m.area, { actor });
       this.audit("outcome_cleared", id, actor);
       return { ok: true, id, signal, helpful_count: m.helpful_count, harmful_count: 0 };
     }
@@ -743,6 +755,7 @@ export class MemoryVault extends DurableObject<Env> {
       if (reason && looksLikeSecret(reason)) return { ok: false, error: "Reason looks like a secret/credential; not stored." };
       const nextHarmful = Number(m.harmful_count ?? 0) + 1;
       this.sql.exec(`UPDATE memories SET harmful_count = ?, flagged_reason = ? WHERE id = ?`, nextHarmful, reason || m.flagged_reason || null, id);
+      recordMemoryChange(this.sql, id, "flagged", m.area, { actor });
       this.audit("outcome_harmful", id, actor, { harmful_count: nextHarmful, ...(reason ? { reason } : {}) });
       return { ok: true, id, signal, helpful_count: m.helpful_count, harmful_count: nextHarmful, flagged_reason: reason || m.flagged_reason || null };
     }
@@ -808,6 +821,7 @@ export class MemoryVault extends DurableObject<Env> {
       if (m.supersedes && m.supersedes !== twin) this.markSuperseded(m.supersedes, twin, actor);
       unionEvidence(this.sql, twin, [id]);
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
+      recordMemoryChange(this.sql, id, "deleted", m.area, { actor });
       clearMemoryTags(this.sql, id);
       this.audit("approve_merge", twin, actor, { proposal: id, supersedes: m.supersedes });
       await this.indexNow([id]); // also syncs m.supersedes, queued by markSuperseded
@@ -825,6 +839,7 @@ export class MemoryVault extends DurableObject<Env> {
     const m = this.get(id);
     if (!m) return { ok: false, error: "not found" };
     this.sql.exec(`UPDATE memories SET status = 'rejected', updated_at = ? WHERE id = ?`, now(), id);
+    recordMemoryChange(this.sql, id, "rejected", m.area, { actor });
     clearMemoryTags(this.sql, id);
     markAreaDirty(this.sql, m.area);
     this.audit("reject", id, actor);
@@ -835,6 +850,7 @@ export class MemoryVault extends DurableObject<Env> {
     const m = this.get(id);
     if (!m) return { ok: false, error: "not found" };
     this.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
+    recordMemoryChange(this.sql, id, "deleted", m.area, { actor });
     clearMemoryTags(this.sql, id);
     markAreaDirty(this.sql, m.area);
     this.audit("delete", id, actor);
@@ -905,10 +921,12 @@ export class MemoryVault extends DurableObject<Env> {
     }
     // Substantive content-hash change: reset corroboration ledger to a fresh baseline, clear UI harmful flag, re-index.
     if (actor === "ui") {
+      const wasFlagged = !!(m.flagged_reason || Number(m.harmful_count ?? 0) > 0);
       this.sql.exec(
         `UPDATE memories SET content = ?, type = ?, source_date = ?, event_start = ?, event_end = ?, content_hash = ?, harmful_count = 0, flagged_reason = NULL, updated_at = ? WHERE id = ?`,
         content, type, nextSourceDate, nextBounds.event_start, nextBounds.event_end, hash, t, id,
       );
+      if (wasFlagged) recordMemoryChange(this.sql, id, "unflagged", m.area, { actor });
     } else {
       this.sql.exec(
         `UPDATE memories SET content = ?, type = ?, source_date = ?, event_start = ?, event_end = ?, content_hash = ?, updated_at = ? WHERE id = ?`,
@@ -968,6 +986,7 @@ export class MemoryVault extends DurableObject<Env> {
     const t = now();
     for (const m of targets) {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, m.id);
+      recordMemoryChange(this.sql, m.id, "forgotten", m.area, { actor });
       this.sql.exec(`DELETE FROM staged_candidates WHERE content_hash = ?`, m.content_hash);
       clearMemoryTags(this.sql, m.id);
       markAreaDirty(this.sql, m.area);
@@ -1119,15 +1138,20 @@ export class MemoryVault extends DurableObject<Env> {
     const sessCut = retentionCutoff(ret.session_days, nowMs);
     const stagedCut = retentionCutoff(ret.staged_days, nowMs);
     const t = now();
-    const superseded = supCut ? this.sql.exec(`SELECT id FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut).toArray().map((r) => r.id as string) : [];
-    const rejected = rejCut ? this.sql.exec(`SELECT id, type, content_hash FROM memories WHERE status = 'rejected' AND updated_at < ?`, rejCut).toArray() : [];
+    const supersededRows = supCut ? this.sql.exec(`SELECT id, area FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut).toArray() : [];
+    const superseded = supersededRows.map((r) => r.id as string);
+    const rejected = rejCut ? this.sql.exec(`SELECT id, type, content_hash, area FROM memories WHERE status = 'rejected' AND updated_at < ?`, rejCut).toArray() : [];
     // Same predicate as the SELECT above (no await in between), so this deletes exactly those rows.
     if (supCut) {
       this.sql.exec(`DELETE FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut);
-      for (const id of superseded) clearMemoryTags(this.sql, id);
+      for (const r of supersededRows) {
+        recordMemoryChange(this.sql, r.id as string, "deleted", (r.area as string | null) ?? null, { actor });
+        clearMemoryTags(this.sql, r.id as string);
+      }
     }
     for (const r of rejected) {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, r.id);
+      recordMemoryChange(this.sql, r.id as string, "deleted", (r.area as string | null) ?? null, { actor });
       clearMemoryTags(this.sql, r.id as string);
       if (!this.isExcluded(r.content_hash as string))
         this.sql.exec(`INSERT INTO exclusions(id, pattern_hash, description, created_at) VALUES (?, ?, ?, ?)`,
@@ -1147,11 +1171,17 @@ export class MemoryVault extends DurableObject<Env> {
     }
     const sessions = sessCut ? expireSessions(this.sql, sessCut) : 0;
     const staged = stagedCut ? expireStaged(this.sql, stagedCut) : 0;
+    const relay = cleanupRelay(this.sql, nowMs);
     this.queueIndex(superseded); // rejected rows already have no vectors
     await this.syncIndex(superseded);
-    const result = { at: t, superseded: superseded.length, rejected: rejected.length, rejected_skills, audit, sessions, staged };
+    const result = {
+      at: t, superseded: superseded.length, rejected: rejected.length, rejected_skills, audit, sessions, staged,
+      handoffs_expired: relay.handoffs_expired, changes_pruned: relay.changes_pruned,
+    };
     setSetting(this.sql, "last_cleanup", JSON.stringify(result));
-    if (superseded.length || rejected.length || rejected_skills || audit || sessions || staged) this.audit("cleanup", null, actor, result);
+    if (superseded.length || rejected.length || rejected_skills || audit || sessions || staged || relay.handoffs_expired || relay.changes_pruned || relay.handoffs_closed_deleted) {
+      this.audit("cleanup", null, actor, result);
+    }
     return { ok: true, ...result };
   }
   async setApprovalMode(mode: string, actor = "ui") {
@@ -1297,4 +1327,69 @@ export class MemoryVault extends DurableObject<Env> {
   async approveSkill(id: string, overrides?: Parameters<typeof doApproveSkill>[2], actor = "ui") { return doApproveSkill(this.sql, id, overrides, actor); }
   async rejectSkill(id: string, actor = "ui") { return doRejectSkill(this.sql, id, actor); }
   async deleteSkill(id: string, actor = "ui") { return doDeleteSkill(this.sql, id, actor); }
+
+  // ---------- Agent Relay (delegated to ./vault/relay.ts) ----------
+  private relayCaller(input: Partial<RelayCaller> & { actor?: string } = {}): RelayCaller {
+    return {
+      actor: input.actor ?? "ui",
+      client: input.client ?? null,
+      grantId: input.grantId ?? null,
+      isOwner: input.isOwner ?? (input.actor === "ui" || !input.actor),
+      excludeAreas: input.excludeAreas,
+      deniedSkills: input.deniedSkills,
+      writeMode: input.writeMode ?? "default",
+      ownerName: input.ownerName ?? this.env.OWNER_NAME ?? null,
+    };
+  }
+  async createHandoff(input: Parameters<typeof doCreateHandoff>[1], caller: Partial<RelayCaller> = {}) {
+    return doCreateHandoff(this.sql, input, this.relayCaller(caller));
+  }
+  async listHandoffs(input: Parameters<typeof doListHandoffs>[1] = {}, caller: Partial<RelayCaller> = {}) {
+    return doListHandoffs(this.sql, input, this.relayCaller(caller));
+  }
+  async claimHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doClaimHandoff(this.sql, id, this.relayCaller(caller));
+  }
+  async releaseHandoff(input: { id?: string; claim_token?: string }, caller: Partial<RelayCaller> = {}, opts: { ownerOverride?: boolean } = {}) {
+    return doReleaseHandoff(this.sql, input, this.relayCaller(caller), opts);
+  }
+  async completeHandoff(
+    input: { id?: string; claim_token?: string; result?: string; memories?: unknown },
+    caller: Partial<RelayCaller> = {},
+  ) {
+    const who = this.relayCaller(caller);
+    const prepared = completeHandoffPrepare(this.sql, input, who);
+    if (!prepared.ok) return prepared;
+    const proposals: unknown[] = [];
+    const storedIds: string[] = [];
+    for (const mem of prepared.memories) {
+      const saved = await this.remember({
+        ...mem,
+        actor: who.actor,
+        excludeAreas: who.excludeAreas,
+        grantId: who.grantId ?? undefined,
+        ...(who.writeMode === "propose_only" ? { status: "proposed", canCorroborate: false } : {}),
+      });
+      proposals.push(saved);
+      if (saved.ok && saved.id && saved.status !== "not_stored") storedIds.push(saved.id);
+    }
+    const finished = finishCompleteHandoff(this.sql, prepared.id, String(input.claim_token), prepared.result, storedIds, who);
+    if (!finished.ok) return finished;
+    return { ...finished, proposals };
+  }
+  async getChanges(input: Parameters<typeof doGetChanges>[1] = {}, caller: Partial<RelayCaller> = {}) {
+    return doGetChanges(this.sql, input, this.relayCaller(caller));
+  }
+  async approveHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doApproveHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));
+  }
+  async cancelHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doCancelHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));
+  }
+  async deleteHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doDeleteHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));
+  }
+  async sweepHandoffs() {
+    return sweepHandoffs(this.sql);
+  }
 }

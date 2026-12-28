@@ -10,6 +10,7 @@ import { labelArea, markAreaSummaryDirty } from "./areas";
 import { BumpedEvidence, reverseMergeEvidence, unionEvidence } from "./corroboration";
 import { deferJob, deleteJob, dueJobs, enqueueHashJob, enqueueIndexJobs, failJob, hasJob } from "./jobs";
 import { judgeConflicts } from "./recall";
+import { recordMemoryChange } from "./relay";
 import { clearMemoryTags, queueTag } from "./tagging";
 import {
   audit, findByHash, getMemory, isExcluded, MERGE_JOB_BATCH, MERGE_JOB_MAX_ATTEMPTS,
@@ -259,7 +260,9 @@ export async function undoMerge(deps: MergeDeps, mergeId: number, actor = "ui") 
       sql.exec(`UPDATE memories SET supersedes = NULL WHERE id = ? AND supersedes IN (${d.from.map(() => "?").join(",")})`, d.into, ...d.from);
     }
   } else {
+    const gone = getMemory(sql, d.into);
     sql.exec(`DELETE FROM memories WHERE id = ?`, d.into);
+    if (gone) recordMemoryChange(sql, d.into, "deleted", gone.area, { actor });
     clearMemoryTags(sql, d.into);
   }
   for (const a of dirtyAreas) markAreaSummaryDirty(sql, a);

@@ -11,6 +11,7 @@ import { embedTexts } from "./index-sync";
 import { queueMerge } from "./merge";
 import { judgeConflicts } from "./recall";
 import { clearMemoryTags, queueTag } from "./tagging";
+import { recordMemoryChange } from "./relay";
 import { areaExclusionSql, audit, findByHash, getMemory, isExcluded, newId, now } from "./types";
 
 export interface AutomaticMergeRecord {
@@ -378,6 +379,7 @@ export async function undoBatchVault(deps: ImportDeps, batchId: string, actor = 
     const cur = getMemory(deps.sql, id);
     if (cur?.area) dirtyAreas.add(cur.area);
     deps.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
+    if (cur) recordMemoryChange(deps.sql, id, "deleted", cur.area, { actor });
     clearMemoryTags(deps.sql, id);
   }
 
