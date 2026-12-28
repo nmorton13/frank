@@ -561,11 +561,13 @@ export function completeHandoffPrepare(
   sql: SqlStorage,
   input: { id?: unknown; claim_token?: unknown; result?: unknown; memories?: unknown },
   caller: RelayCaller,
-): { ok: false; error: string } | { ok: true; id: string; result: string; memories: { content: string; type?: string; supersedes?: string; area?: string; source_date?: string }[] } {
+  opts: { ownerOverride?: boolean } = {},
+): { ok: false; error: string } | { ok: true; id: string; claim_token: string; result: string; memories: { content: string; type?: string; supersedes?: string; area?: string; source_date?: string }[] } {
   const denied = writesDenied(caller);
   if (denied) return denied;
   if (typeof input.id !== "string" || !input.id.trim()) return { ok: false, error: "not available" };
-  if (typeof input.claim_token !== "string" || !input.claim_token) return { ok: false, error: "not available" };
+  const ownerSkipToken = !!(opts.ownerOverride && caller.isOwner);
+  if (!ownerSkipToken && (typeof input.claim_token !== "string" || !input.claim_token)) return { ok: false, error: "not available" };
   const result = typeof input.result === "string" ? input.result.trim() : "";
   if (!result) return { ok: false, error: "result is required" };
   if (result.length > HANDOFF_RESULT_MAX) return { ok: false, error: `result too long (max ${HANDOFF_RESULT_MAX} chars)` };
@@ -574,7 +576,8 @@ export function completeHandoffPrepare(
   sweepHandoffs(sql);
   const t = now();
   const row = visibleHandoff(sql, input.id.trim(), caller);
-  if (!row || row.status !== "claimed" || row.claim_token !== input.claim_token) return { ok: false, error: "not available" };
+  if (!row || row.status !== "claimed" || !row.claim_token) return { ok: false, error: "not available" };
+  if (!ownerSkipToken && row.claim_token !== input.claim_token) return { ok: false, error: "not available" };
   if (!row.lease_expires_at || row.lease_expires_at <= t) return { ok: false, error: "not available" };
 
   const memories: { content: string; type?: string; supersedes?: string; area?: string; source_date?: string }[] = [];
@@ -596,7 +599,7 @@ export function completeHandoffPrepare(
       });
     }
   }
-  return { ok: true, id: row.id, result, memories };
+  return { ok: true, id: row.id, claim_token: row.claim_token, result, memories };
 }
 
 export function finishCompleteHandoff(
@@ -606,14 +609,23 @@ export function finishCompleteHandoff(
   result: string,
   resultMemoryIds: string[],
   caller: RelayCaller,
+  opts: { ownerOverride?: boolean } = {},
 ) {
   const t = now();
-  const cursor = sql.exec(
-    `UPDATE handoffs SET status = 'done', result = ?, result_memory_ids = ?, closed_at = ?, updated_at = ?,
-       claim_token = NULL, lease_expires_at = NULL
-     WHERE id = ? AND status = 'claimed' AND claim_token = ? AND lease_expires_at > ?`,
-    result, JSON.stringify(resultMemoryIds), t, t, id, claimToken, t,
-  );
+  const ownerSkipToken = !!(opts.ownerOverride && caller.isOwner);
+  const cursor = ownerSkipToken
+    ? sql.exec(
+      `UPDATE handoffs SET status = 'done', result = ?, result_memory_ids = ?, closed_at = ?, updated_at = ?,
+         claim_token = NULL, lease_expires_at = NULL
+       WHERE id = ? AND status = 'claimed' AND lease_expires_at > ?`,
+      result, JSON.stringify(resultMemoryIds), t, t, id, t,
+    )
+    : sql.exec(
+      `UPDATE handoffs SET status = 'done', result = ?, result_memory_ids = ?, closed_at = ?, updated_at = ?,
+         claim_token = NULL, lease_expires_at = NULL
+       WHERE id = ? AND status = 'claimed' AND claim_token = ? AND lease_expires_at > ?`,
+      result, JSON.stringify(resultMemoryIds), t, t, id, claimToken, t,
+    );
   if (!wroteRow(cursor)) return { ok: false, error: "not available" };
   audit(sql, "handoff_complete", null, caller.actor, { id, memories: resultMemoryIds.length });
   return { ok: true, id, status: "done" as const };

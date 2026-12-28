@@ -1356,9 +1356,10 @@ export class MemoryVault extends DurableObject<Env> {
   async completeHandoff(
     input: { id?: string; claim_token?: string; result?: string; memories?: unknown },
     caller: Partial<RelayCaller> = {},
+    opts: { ownerOverride?: boolean } = {},
   ) {
     const who = this.relayCaller(caller);
-    const prepared = completeHandoffPrepare(this.sql, input, who);
+    const prepared = completeHandoffPrepare(this.sql, input, who, opts);
     if (!prepared.ok) return prepared;
     const proposals: unknown[] = [];
     const storedIds: string[] = [];
@@ -1373,7 +1374,7 @@ export class MemoryVault extends DurableObject<Env> {
       proposals.push(saved);
       if (saved.ok && saved.id && saved.status !== "not_stored") storedIds.push(saved.id);
     }
-    const finished = finishCompleteHandoff(this.sql, prepared.id, String(input.claim_token), prepared.result, storedIds, who);
+    const finished = finishCompleteHandoff(this.sql, prepared.id, prepared.claim_token, prepared.result, storedIds, who, opts);
     if (!finished.ok) return finished;
     return { ...finished, proposals };
   }

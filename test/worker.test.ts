@@ -237,6 +237,15 @@ describe("MCP resources, get_history tool, and new dashboard APIs", () => {
     expect(body).toContain(`<script nonce="${nonce}">`);
     expect(body).not.toMatch(/\son(click|change|submit|input|keydown|keyup)=/i);
     expect(body).toContain("safeHttpUrl");
+    expect(body).toContain('data-tab="relay"');
+    expect(body).toContain('id="tab-relay"');
+    expect(body).toContain('id="b_relay"');
+    expect(body).toContain("handoff-approve");
+    expect(body).toContain("handoff-cancel");
+    expect(body).toContain("handoff-release");
+    expect(body).toContain("handoff-delete");
+    expect(body).toContain('"relay"');
+    expect(body.match(/<script/g)?.length).toBe(1);
 
     // Backup restore rejects javascript: source_url on skills
     const backup = await w.h.vault.backup();
@@ -491,25 +500,34 @@ describe("owner Agent Relay REST routes", () => {
     expect(approved.status).toBe(200);
     expect(await approved.json()).toMatchObject({ ok: true, status: "open" });
 
-    const claimed = await w.h.vault.claimHandoff(createdBody.id, {
+    const claimedByOwner = await w.api(`/handoffs/${createdBody.id}/claim`, "POST");
+    expect(claimedByOwner.status).toBe(200);
+    expect(await claimedByOwner.json()).toMatchObject({ ok: true });
+    const completed = await w.api(`/handoffs/${createdBody.id}/complete`, "POST", { result: "Owner finished the leftover." });
+    expect(completed.status).toBe(200);
+    expect(await completed.json()).toMatchObject({ ok: true, status: "done" });
+
+    const reopen = await w.api("/handoffs", "POST", { title: "Release me", body: "Claim then owner-release." });
+    const reopenBody = await reopen.json() as { id: string };
+    const claimed = await w.h.vault.claimHandoff(reopenBody.id, {
       actor: "mcp:Cursor", client: "Cursor", grantId: "grant_c", isOwner: false, writeMode: "default",
     });
     expect(claimed.ok).toBe(true);
-    const released = await w.api(`/handoffs/${createdBody.id}/release`, "POST");
+    const released = await w.api(`/handoffs/${reopenBody.id}/release`, "POST");
     expect(released.status).toBe(200);
     expect(await released.json()).toMatchObject({ ok: true });
-    expect((w.h.db.prepare(`SELECT status, claim_token FROM handoffs WHERE id = ?`).get(createdBody.id) as { status: string; claim_token: string | null }))
+    expect((w.h.db.prepare(`SELECT status, claim_token FROM handoffs WHERE id = ?`).get(reopenBody.id) as { status: string; claim_token: string | null }))
       .toMatchObject({ status: "open", claim_token: null });
 
-    const cancelled = await w.api(`/handoffs/${createdBody.id}/cancel`, "POST");
+    const cancelled = await w.api(`/handoffs/${reopenBody.id}/cancel`, "POST");
     expect(cancelled.status).toBe(200);
     expect(await cancelled.json()).toMatchObject({ ok: true });
-    expect((w.h.db.prepare(`SELECT status FROM handoffs WHERE id = ?`).get(createdBody.id) as { status: string }).status).toBe("cancelled");
+    expect((w.h.db.prepare(`SELECT status FROM handoffs WHERE id = ?`).get(reopenBody.id) as { status: string }).status).toBe("cancelled");
 
-    const deleted = await w.api(`/handoffs/${createdBody.id}`, "DELETE");
+    const deleted = await w.api(`/handoffs/${reopenBody.id}`, "DELETE");
     expect(deleted.status).toBe(200);
     expect(await deleted.json()).toMatchObject({ ok: true });
-    expect(w.h.db.prepare(`SELECT id FROM handoffs WHERE id = ?`).get(createdBody.id)).toBeUndefined();
+    expect(w.h.db.prepare(`SELECT id FROM handoffs WHERE id = ?`).get(reopenBody.id)).toBeUndefined();
 
     const mem = await (await w.api("/memories", "POST", { content: "Sam keeps a spare house key with a neighbor.", type: "fact" })).json() as { id: string };
     expect((await w.api(`/memories/${mem.id}`, "DELETE")).status).toBe(200);
