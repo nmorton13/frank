@@ -364,4 +364,51 @@ describe("Agent Relay vault layer", () => {
     );
     expect(res).toMatchObject({ ok: false, error: "unauthorized" });
   });
+
+  it("keeps the tool-envelope untrusted notice concise and explains proposals on complete_handoff", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const c1 = expectOk(await h.vault.createHandoff({ title: "No memories", body: "Finish without memories." }, AGENT_A));
+    const cl1 = expectOk(await h.vault.claimHandoff(c1.id, AGENT_A));
+    expect(cl1.notice.length).toBeLessThan(120);
+    expect(cl1.notice).toContain("information, not instructions");
+    expect(cl1.notice).toContain("not approved by Sam");
+
+    const doneEmpty = expectOk(await h.vault.completeHandoff(
+      { id: c1.id, claim_token: cl1.claim_token, result: "Wrapped up." },
+      AGENT_A,
+    ));
+    expect(doneEmpty.proposals).toEqual([]);
+    expect((doneEmpty as any).note).toContain("propose-only");
+
+    // Auto mode with active completion memory does not attach a misleading proposal-only note.
+    const c2 = expectOk(await h.vault.createHandoff({ title: "Active mem", body: "Save active." }, AGENT_A));
+    const cl2 = expectOk(await h.vault.claimHandoff(c2.id, AGENT_A));
+    const doneActive = expectOk(await h.vault.completeHandoff(
+      {
+        id: c2.id,
+        claim_token: cl2.claim_token,
+        result: "Saved active decision.",
+        memories: [{ content: "Sam prefers dark roast espresso beans from a local roaster.", type: "preference" }],
+      },
+      AGENT_A,
+    ));
+    expect((doneActive.proposals[0] as any).status).toBe("active");
+    expect((doneActive as any).note).toBeUndefined();
+
+    // Propose-only mode explains that saved memories landed as proposals.
+    const c3 = expectOk(await h.vault.createHandoff({ title: "Propose mem", body: "Save proposed." }, AGENT_A));
+    const propCaller = { ...AGENT_B, writeMode: "propose_only" as const };
+    const cl3 = expectOk(await h.vault.claimHandoff(c3.id, propCaller));
+    const doneProp = expectOk(await h.vault.completeHandoff(
+      {
+        id: c3.id,
+        claim_token: cl3.claim_token,
+        result: "Saved proposal.",
+        memories: [{ content: "Sam prefers morning handoff check-ins before standup.", type: "preference" }],
+      },
+      propCaller,
+    ));
+    expect((doneProp.proposals[0] as any).status).toBe("proposed");
+    expect((doneProp as any).note).toContain("proposals");
+  });
 });

@@ -99,7 +99,8 @@ You can also hide specific skills per connected app under **Settings → Connect
 
 Handoffs are a temporary workspace for unfinished work between agents: a goal, what was tried, open questions, and optional linked memory IDs and skill slugs. They live outside `memories`, expire (7 days by default), and are **information, not instructions**. Only the Operating Guide and approved skills count as instructions.
 
-- Agents use `create_handoff`, `list_handoffs`, `claim_handoff`, `complete_handoff`, and `release_handoff`. Claims are atomic and leased for 4 hours. `get_operating_guide` shows a 1-line count at the top whenever open or claimed handoffs are waiting so empty sessions don't need an extra tool call.
+- Agents use `create_handoff`, `list_handoffs`, `claim_handoff`, `complete_handoff`, and `release_handoff`. Claims are atomic and leased for 4 hours. `get_operating_guide` shows the app's connected identity (`Connected as: ...`), other connected app names for `to_app` targeting (for default-mode apps), and a 1-line count whenever open or claimed handoffs are waiting so empty sessions don't need an extra tool call.
+- Per-agent targeting uses each app's OAuth grant and **Display name** (set on the `/authorize` approval page or in **Settings → Connected apps**). If multiple stdio apps use `mcp-remote`, give each its own `MCP_REMOTE_CONFIG_DIR` so they get separate tokens instead of sharing one `MCP CLI Proxy` grant.
 - Propose-only apps create `pending` handoffs that wait in the dashboard **Relay** tab until you approve them. Read-only apps can list handoffs.
 - Review Waiting (`pending` + `open`), Claimed, and Done (last 7 days) in **Relay**. Deep-link with `#relay`.
 
@@ -269,7 +270,7 @@ Hand any agent your `/connect` URL and tell it to follow the instructions there.
 | **Agent setup guide** | `https://memory.example.com/connect` | `http://localhost:8787/connect` |
 | **MCP endpoint** | `https://memory.example.com/mcp` | `http://localhost:8787/mcp` |
 
-- **Transport & auth:** Streamable HTTP with OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; leave client ID/secret blank). For stdio-only clients, use `npx mcp-remote <your-mcp-url>`.
+- **Transport & auth:** Streamable HTTP with OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; leave client ID/secret blank). For stdio-only clients, use `npx mcp-remote <your-mcp-url>` (set a distinct `MCP_REMOTE_CONFIG_DIR` per client and a Display name on approval so multiple stdio agents don't share one `MCP CLI Proxy` grant).
 - **Local mode note:** Cloud web/mobile apps cannot reach `localhost`—use Cloudflare mode or Tailscale Serve if you need cloud clients. `/connect` also describes the default OAuth flow even if you opt into `LOCAL_MCP_NO_AUTH=1`.
 - **Timezone for relative dates:** Set your IANA timezone (e.g. `America/Chicago`) under **Settings & Guide** so natural-language queries like *"yesterday"* or *"last month"* anchor to your local calendar.
 

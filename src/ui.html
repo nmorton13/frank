@@ -264,7 +264,8 @@
           <div class="row">
             <input id="hnd_area" list="hnd_area_list" maxlength="60" placeholder="area (optional)" style="width:12rem">
             <datalist id="hnd_area_list"></datalist>
-            <input id="hnd_to" maxlength="80" placeholder="to app (optional)" style="width:12rem">
+            <input id="hnd_to" list="hnd_app_list" maxlength="80" placeholder="to app (optional)" style="width:12rem">
+            <datalist id="hnd_app_list"></datalist>
             <input id="hnd_ttl" type="number" min="1" max="30" value="7" title="TTL in days" style="width:5.5rem">
             <span class="meta">days</span>
             <button class="p" data-action="handoff-create">Create handoff</button>
@@ -695,12 +696,31 @@ async function loadApps() {
   const sharedAreas = areasList.filter((a) => !a.private);
   connectedAppsCache = {};
   const modeLabel = { default: "", propose_only: "propose-only", read_only: "read-only" };
+  const isGenericProxy = (s) => /^(mcp[\s_-]*(cli[\s_-]*)?proxy|mcp-remote)$/i.test(String(s || "").trim());
+  const nameCounts = {};
+  const effectiveNames = [];
+  for (const g of apps) {
+    const eff = String(g.display_name || g.client_name || "").trim();
+    if (!eff) continue;
+    const k = eff.toLowerCase();
+    nameCounts[k] = (nameCounts[k] || 0) + 1;
+    effectiveNames.push(eff);
+  }
+  const appListEl = $("hnd_app_list");
+  if (appListEl) {
+    const uniqueNames = [...new Set(effectiveNames)].sort((a, b) => a.localeCompare(b));
+    appListEl.innerHTML = uniqueNames.map((n) => '<option value="' + esc(n) + '">').join("");
+  }
   $("apps").innerHTML = apps.length ? apps.map((g) => {
     connectedAppsCache[g.grant_id] = g;
     const title = g.display_name || g.client_name;
     const orig = g.display_name && g.display_name !== g.client_name ? ' <span class="meta">(' + esc(g.client_name) + ')</span>' : '';
+    const duplicateName = title && nameCounts[String(title).trim().toLowerCase()] > 1;
+    const genericName = !g.display_name && isGenericProxy(g.client_name);
     const badges = [
       modeLabel[g.write_mode] ? '<span class="pill st-proposed">' + esc(modeLabel[g.write_mode]) + '</span>' : '',
+      duplicateName ? '<span class="pill st-proposed" title="Set unique Display names so Agent Relay to_app can distinguish these apps">shared name</span>' : '',
+      genericName ? '<span class="pill st-proposed" title="Generic MCP proxy name — set a specific Display name for Agent Relay targeting">set Display name</span>' : '',
       ...(g.allowed_private_areas || []).map((a) => '<span class="pill area">private: ' + esc(a) + '</span>'),
       (g.denied_areas || []).length ? '<span class="pill">hides ' + g.denied_areas.length + ' area' + (g.denied_areas.length === 1 ? '' : 's') + '</span>' : '',
       (g.denied_skills || []).length ? '<span class="pill">hides ' + g.denied_skills.length + ' skill' + (g.denied_skills.length === 1 ? '' : 's') + '</span>' : '',

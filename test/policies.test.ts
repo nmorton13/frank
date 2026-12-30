@@ -1191,4 +1191,77 @@ describe("Agent Relay MCP tools, write modes, and isolation", () => {
     const claimed = await callTool(w, target.access, "claim_handoff", { id: created.id });
     expect(claimed.ok).toBe(true);
   });
+
+  it("reports Connected as identity, shares relay targets only with default apps, and warns on generic MCP proxies", async () => {
+    const w = createWorker();
+    await w.h.vault.setApprovalMode("auto", "ui");
+
+    // Generic proxy registration triggers a clear Display name hint on /authorize; normal client does not.
+    const proxyReg = await w.register("MCP CLI Proxy");
+    const proxyAuth = await w.authQuery(proxyReg.client_id);
+    const proxyConsent = await w.openConsent(proxyAuth.q);
+    expect(proxyConsent.page).toContain("generic MCP proxy");
+    expect(proxyConsent.page).toContain("MCP_REMOTE_CONFIG_DIR");
+
+    const normalReg = await w.register("Claude Code");
+    const normalAuth = await w.authQuery(normalReg.client_id);
+    const normalConsent = await w.openConsent(normalAuth.q);
+    expect(normalConsent.page).not.toContain("generic MCP proxy");
+
+    const claude = await w.connect("Claude Code");
+    const agy = await w.connect("Antigravity");
+    const propApp = await w.connect("Cloud Propose");
+    const roApp = await w.connect("Cloud ReadOnly");
+    const revokedApp = await w.connect("Old Revoked");
+    await w.api(`/oauth/grants/${encodeURIComponent(propApp.grantId)}/policy`, "PUT", { write_mode: "propose_only" });
+    await w.api(`/oauth/grants/${encodeURIComponent(roApp.grantId)}/policy`, "PUT", { write_mode: "read_only" });
+    await w.api(`/oauth/grants/${encodeURIComponent(revokedApp.grantId)}`, "DELETE");
+
+    // Default-mode app sees its own identity + other active connected apps (excluding revoked grants).
+    const claudeGuide = await callTool(w, claude.access, "get_operating_guide");
+    expect(claudeGuide.text).toContain("Connected as: Claude Code");
+    expect(claudeGuide.text).toContain("other connected apps for relay to_app:");
+    expect(claudeGuide.text).toContain("Antigravity");
+    expect(claudeGuide.text).not.toContain("Old Revoked");
+
+    // Default-mode create_handoff warns (non-blocking) when to_app matches no currently connected app,
+    // and stays quiet when to_app matches case-insensitively.
+    const missed = await callTool(w, claude.access, "create_handoff", {
+      title: "Typo target",
+      body: "Checking target warning.",
+      to_app: "NonExistentApp",
+    });
+    expect(missed).toMatchObject({ ok: true, status: "open" });
+    expect(missed.note).toContain('No currently connected app is named "NonExistentApp"');
+    expect(missed.note).toContain("Antigravity");
+    expect(missed.note).not.toContain("Old Revoked");
+
+    const matched = await callTool(w, claude.access, "create_handoff", {
+      title: "Exact target",
+      body: "For Antigravity.",
+      to_app: "antigravity",
+    });
+    expect(matched).toMatchObject({ ok: true, status: "open" });
+    expect(matched.note).toBeUndefined();
+
+    // Restricted apps (propose_only and read_only) see their OWN Connected as line,
+    // and NEVER enumerate other connected app names in get_operating_guide or create_handoff.
+    const propGuide = await callTool(w, propApp.access, "get_operating_guide");
+    expect(propGuide.text).toContain("Connected as: Cloud Propose");
+    expect(propGuide.text).not.toContain("other connected apps");
+    expect(propGuide.text).not.toContain("Antigravity");
+
+    const propMissed = await callTool(w, propApp.access, "create_handoff", {
+      title: "Propose probe",
+      body: "Should not leak app list.",
+      to_app: "NonExistentApp",
+    });
+    expect(propMissed).toMatchObject({ ok: true, status: "pending" });
+    expect(propMissed.note).toBeUndefined();
+
+    const roGuide = await callTool(w, roApp.access, "get_operating_guide");
+    expect(roGuide.text).toContain("Connected as: Cloud ReadOnly");
+    expect(roGuide.text).not.toContain("other connected apps");
+    expect(roGuide.text).not.toContain("Antigravity");
+  });
 });

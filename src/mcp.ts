@@ -33,6 +33,8 @@ export interface McpCaller {
   skills?: ActiveSkillSummary[];
   /** Effective per-grant access policy (private-area exclusions, write mode, skill filters). */
   policy?: EffectivePolicy;
+  /** Optional read-only lookup of active connected app display names (only passed for default-mode callers). */
+  listAppNames?: () => Promise<string[]>;
 }
 
 export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
@@ -108,12 +110,17 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
   new SkillsExtension({ source: skillSource, cacheHint: { ttlMs: 60_000, cacheScope: "private" } }).attach(server);
 
   const formatGuide = async () => {
-    const [g, approvalMode, newerDefault, rawAreas, rawSkills, relayCounts] = await Promise.all([
+    const [g, approvalMode, newerDefault, rawAreas, rawSkills, relayCounts, appNames] = await Promise.all([
       vault.getOperatingGuide(), vault.getApprovalMode(), vault.newerDefaultGuide(), vault.listAreas(),
       vault.listActiveSkillSummaries(), vault.countVisibleHandoffs(relayCaller),
+      writeMode === "default" && caller.listAppNames ? caller.listAppNames().catch(() => [] as string[]) : Promise.resolve([] as string[]),
     ]);
     const areas = rawAreas.filter((a) => !excludedSet.has(a.name));
     const skills = rawSkills.filter((s) => !deniedSkills.has(s.slug));
+    const otherApps = appNames.filter((n) => !client || n.toLowerCase() !== client.toLowerCase());
+    const identityLine = client
+      ? `\nConnected as: ${client}${otherApps.length ? ` (other connected apps for relay to_app: ${otherApps.join(", ")})` : ""}`
+      : "";
     const mode = writeMode === "read_only"
       ? "read-only (this app can read memories and skills, but cannot write)"
       : writeMode === "propose_only"
@@ -140,7 +147,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     const skillList = skills.length
       ? `\n\n## Skills in this vault (check before starting a task; call get_skill(slug) before proceeding when one matches)\n${skills.map((s) => `- ${s.slug}: ${s.description}`).join("\n")}`
       : "";
-    return `Operating Guide v${g.version} (updated ${g.updated_at})\nCurrent approval mode: ${mode}${notice}${relayHint}${skillList}\n\n${g.content}${areaList}`;
+    return `Operating Guide v${g.version} (updated ${g.updated_at})${identityLine}\nCurrent approval mode: ${mode}${notice}${relayHint}${skillList}\n\n${g.content}${areaList}`;
   };
 
   server.registerResource("operating_guide", "memory://guide", {
@@ -428,17 +435,30 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
   if (writeMode !== "read_only") {
     server.registerTool("create_handoff", {
       title: "Create handoff",
-      description: t("Leave a temporary handoff for another agent: a goal, what was tried, and open questions. Not a durable memory and not a to-do. Optional area, to_app (target app display name), linked memory_ids and skill_slugs, and ttl_days (1–30, default 7). Unknown or hidden memory_ids are dropped. In propose-only mode the handoff lands as pending until {owner} approves it. Never include secrets."),
+      description: t("Leave a temporary handoff for another agent: a goal, what was tried, and open questions. Not a durable memory and not a to-do. Optional area, to_app (target app display name; omit so any agent can claim), linked memory_ids and skill_slugs, and ttl_days (1–30, default 7). Unknown or hidden memory_ids are dropped. In propose-only mode the handoff lands as pending until {owner} approves it. Never include secrets."),
       inputSchema: z.object({
         title: z.string().min(1).max(HANDOFF_TITLE_MAX).describe("Short title (max 200 chars)"),
         body: z.string().min(1).max(HANDOFF_BODY_MAX).describe("Goal, what was tried, and open questions (max 4000 chars)"),
         area: z.string().max(HANDOFF_AREA_MAX).optional().describe("Optional area name"),
-        to_app: z.string().max(HANDOFF_TO_APP_MAX).optional().describe("Optional target app display name (case-insensitive)"),
+        to_app: z.string().max(HANDOFF_TO_APP_MAX).optional().describe("Optional target app display name (case-insensitive; omit so any agent can claim)"),
         memory_ids: z.array(z.string().min(1)).max(HANDOFF_MEMORY_IDS_MAX).optional().describe("Linked memory ids (max 20)"),
         skill_slugs: z.array(z.string().min(1)).max(HANDOFF_SKILL_SLUGS_MAX).optional().describe("Linked skill slugs (max 10)"),
         ttl_days: z.number().int().min(HANDOFF_TTL_MIN_DAYS).max(HANDOFF_TTL_MAX_DAYS).optional().describe("Days until expiry (1–30, default 7)"),
       }),
-    }, async (a) => json(await vault.createHandoff(a, relayCaller)));
+    }, async (a) => {
+      const created = await vault.createHandoff(a, relayCaller);
+      if (created.ok && a.to_app?.trim() && writeMode === "default" && caller.listAppNames) {
+        const names = await caller.listAppNames().catch(() => [] as string[]);
+        const target = a.to_app.trim();
+        if (names.length > 0 && !names.some((n) => n.toLowerCase() === target.toLowerCase())) {
+          return json({
+            ...created,
+            note: `No currently connected app is named "${target}" (connected apps: ${names.join(", ")}). It will only become visible when an app uses that display name.`,
+          });
+        }
+      }
+      return json(created);
+    });
 
     server.registerTool("claim_handoff", {
       title: "Claim handoff",
@@ -459,7 +479,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
 
     server.registerTool("complete_handoff", {
       title: "Complete handoff",
-      description: t("Mark a claimed handoff done with a short result. Requires a valid claim_token and an active lease. Optional memories (max 5) are saved with your normal write policy; propose-only apps store them as proposed. A memory that is not stored does not block completion. Never include secrets in the result."),
+      description: t("Mark a claimed handoff done with a short result. Requires a valid claim_token and an active lease. Optional memories (max 5) are saved with your normal write policy and returned in proposals (active in auto mode; proposed in propose-only or review mode). A memory that is not stored does not block completion. Never include secrets in the result."),
       inputSchema: z.object({
         id: z.string().min(1).describe("Handoff id"),
         claim_token: z.string().min(1).describe("Token returned by claim_handoff"),

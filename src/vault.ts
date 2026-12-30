@@ -1380,7 +1380,13 @@ export class MemoryVault extends DurableObject<Env> {
     }
     const finished = finishCompleteHandoff(this.sql, prepared.id, prepared.claim_token, prepared.result, storedIds, finalWho, opts);
     if (!finished.ok) return finished;
-    return { ...finished, proposals };
+    const anyProposed = proposals.some((p) => p && typeof p === "object" && (p as { status?: string }).status === "proposed");
+    const note = proposals.length === 0
+      ? "No memories saved on completion (optional memories follow your normal write policy and land as proposals in propose-only or review mode)."
+      : anyProposed
+        ? "Memories saved on completion landed as proposals awaiting owner approval (propose-only or review mode)."
+        : undefined;
+    return { ...finished, proposals, ...(note ? { note } : {}) };
   }
   async approveHandoff(id: string, caller: Partial<RelayCaller> = {}) {
     return doApproveHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));

@@ -20,9 +20,9 @@ Pick the section for the app you're running in. If you can run the command yours
 - **OpenAI Codex** (CLI, IDE extension, ChatGPT desktop app): run \`codex mcp add frank-memory --url ${mcp}\`, then \`codex mcp login frank-memory\`.
 - **ChatGPT (web)**: Settings → Apps & Connectors → add a custom MCP connector with the URL ${mcp}. This needs a plan with developer mode or custom connectors.
 - **Cursor**: add \`{ "mcpServers": { "frank-memory": { "url": "${mcp}" } } }\` to \`~/.cursor/mcp.json\`, then click the **Needs login** button.
-- **Anything else**: add ${mcp} as a remote (Streamable HTTP) MCP server. For stdio-only clients, use \`npx mcp-remote ${mcp}\`.
+- **Anything else**: add ${mcp} as a remote (Streamable HTTP) MCP server. For stdio-only clients, use \`npx mcp-remote ${mcp}\` — and if you connect more than one stdio client on the same machine, set a distinct \`MCP_REMOTE_CONFIG_DIR\` per app (e.g. \`MCP_REMOTE_CONFIG_DIR=~/.mcp-auth/frank-<agent> npx mcp-remote ${mcp}\`) and give each a unique **Display name** on the approval page so they get separate OAuth tokens and distinct Agent Relay \`to_app\` identities instead of sharing one \`MCP CLI Proxy\` grant.
 
-A browser window opens the frank-memory approval page. {Owner} signs in there and clicks **Approve**. Only {owner} can approve; if the page asks you for anything, stop and let {owner} handle it.
+A browser window opens the frank-memory approval page. {Owner} signs in there, optionally sets a **Display name** (recommended for Agent Relay \`to_app\` targeting and attribution), and clicks **Approve**. Only {owner} can approve; if the page asks you for anything, stop and let {owner} handle it.
 
 ## 2. Make it permanent: save standing instructions (required)
 

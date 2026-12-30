@@ -492,6 +492,25 @@ async function connectedApps(env: Env, vault: DurableObjectStub<MemoryVault>) {
   });
 }
 
+/** Read-only list of effective display names for active connected apps (used for Relay targeting hints). */
+async function connectedAppNames(env: Env, vault: DurableObjectStub<MemoryVault>): Promise<string[]> {
+  const [revokedList, rawApps, policies] = await Promise.all([
+    vault.revokedGrantIds(),
+    listConnectedApps(env) as Promise<{ grant_id: string; client_name?: string; initial_display_name?: string | null }[]>,
+    vault.listGrantPolicies(),
+  ]);
+  const revoked = new Set(revokedList);
+  const byGrant = new Map(policies.map((p) => [p.grant_id, p]));
+  const names = new Set<string>();
+  for (const a of rawApps) {
+    if (revoked.has(a.grant_id)) continue;
+    const p = byGrant.get(a.grant_id);
+    const effective = ((p ? p.display_name : a.initial_display_name) || a.client_name || "").trim();
+    if (effective) names.add(effective);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
+
 /** Grant id from an access token issued by the provider ("userId:grantId:secret"). */
 function grantIdOf(req: Request): string | null {
   const h = req.headers.get("authorization") ?? "";
@@ -520,7 +539,8 @@ const mcpApiHandler = {
     if (revoked) return revokedResponse();
     const allowedHostnames = mcpAllowedHostnames(env);
     const client = policy.displayName || props.clientName;
-    return createMcpHandler(() => buildMcpServer(vault, { client, clientId: props.clientId, grantId, ownerName: env.OWNER_NAME, skills, policy }), {
+    const listAppNames = policy.writeMode === "default" ? () => connectedAppNames(env, vault) : undefined;
+    return createMcpHandler(() => buildMcpServer(vault, { client, clientId: props.clientId, grantId, ownerName: env.OWNER_NAME, skills, policy, listAppNames }), {
       route: "/mcp",
       ...(allowedHostnames?.length ? { allowedHostnames } : {}),
     })(req, env, ctx);

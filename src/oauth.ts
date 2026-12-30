@@ -11,6 +11,8 @@ export const OAUTH_USER_ID = "owner";
 const esc = (s: unknown) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
+const isGenericProxyName = (name: string) => /^(mcp[\s_-]*(cli[\s_-]*)?proxy|mcp-remote)$/i.test(name.trim());
+
 function page(body: string, status = 200, headers?: Headers) {
   const h = new Headers(headers);
   h.set("content-type", "text/html; charset=utf-8");
@@ -46,10 +48,11 @@ async function consentPage(env: Env, req: Request, authReq: AuthRequest, handle:
 <p class="meta">Client ID: <code>${esc(d.clientId)}</code>${d.clientDomain ? `<br>Verified domain: <b>${esc(d.clientDomain)}</b>` : "<br>Client name is self-declared (dynamic registration)."}
 <br>Tokens are sent to: <b>${esc(d.redirectHost)}</b>${d.scope.length ? `<br>Scopes: ${esc(d.scope.join(" "))}` : ""}</p>
 ${d.redirectIsLoopback ? `<p class="warn">The redirect goes to a local app on this computer. Approve only if you just started this connection.</p>` : ""}
+${isGenericProxyName(d.clientName) ? `<p class="warn">This client connects via a generic MCP proxy (<b>${esc(d.clientName)}</b>). Set a specific Display name below (e.g. Antigravity, Cursor, Codex) so memories and Agent Relay <code>to_app</code> targeting identify this agent. If multiple local agents use <code>mcp-remote</code>, give each its own <code>MCP_REMOTE_CONFIG_DIR</code>.</p>` : ""}
 ${error ? `<p class="err">${esc(error)}</p>` : ""}
 <form method="post" action="${esc(action)}">
 <input type="hidden" name="handle" value="${esc(handle)}">
-<label class="fld"><span>Display name (optional)</span><input name="display_name" maxlength="80" placeholder="${esc(d.clientName)}"></label>
+<label class="fld"><span>Display name (recommended — used for Agent Relay <code>to_app</code> &amp; attribution)</span><input name="display_name" maxlength="80" placeholder="${esc(d.clientName)}"></label>
 <label class="fld"><span>Access level</span><select name="write_mode">
   <option value="default" selected>Default (follows vault approval mode)</option>
   <option value="propose_only">Propose only (Inbox review; no delete or bulk import)</option>
