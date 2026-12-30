@@ -118,11 +118,20 @@ describe("private areas and per-app OAuth grant policies", () => {
     const writeSup = await callTool(w, cloudApp.access, "remember", { content: "Sam stopped blood pressure meds on 2026-12-18", supersedes: h2.id, owner_requested: true });
     expect(writeSup.ok).toBe(false);
 
-    // 7. report_outcome, set_memory_area, refresh_area_summary, forget cannot inspect or mutate health
+    // 7. report_outcome, set_memory_area, set_memory_type, archive_memory, refresh_area_summary, forget cannot inspect or mutate health
     expect(await callTool(w, cloudApp.access, "report_outcome", { id: h2.id, signal: "harmful" })).toMatchObject({ ok: false, error: "not found" });
     expect(await callTool(w, cloudApp.access, "set_memory_area", { id: h2.id, area: "frank-memory" })).toMatchObject({ ok: false, error: "not found" });
     expect(await callTool(w, cloudApp.access, "set_memory_area", { id: w1.id, area: "health" })).toMatchObject({ ok: false });
+    expect(await callTool(w, cloudApp.access, "set_memory_type", { id: h2.id, type: "fact" })).toMatchObject({ ok: false, error: "not found" });
+    expect(await callTool(w, cloudApp.access, "archive_memory", { id: h2.id })).toMatchObject({ ok: false, error: "not found" });
     expect(await callTool(w, cloudApp.access, "refresh_area_summary", { area: "health" })).toMatchObject({ ok: false });
+    // Default agent can re-type and archive a visible memory on request
+    expect(await callTool(w, cloudApp.access, "set_memory_type", { id: w1.id, type: "note" })).toMatchObject({ ok: true, id: w1.id, type: "note" });
+    expect((await w.h.vault.getMemory(w1.id!))?.type).toBe("note");
+    expect(await callTool(w, cloudApp.access, "set_memory_type", { id: w1.id, type: "fact" })).toMatchObject({ ok: true, id: w1.id, type: "fact" });
+    const temp = await w.h.vault.remember({ content: "Temporary visible project status", type: "project", area: "frank-memory", status: "active", actor: "ui" });
+    expect(await callTool(w, cloudApp.access, "archive_memory", { id: temp.id })).toMatchObject({ ok: true, id: temp.id, status: "superseded" });
+    expect((await w.h.vault.getMemory(temp.id!))?.status).toBe("superseded");
 
     const forgetDry = await callTool(w, cloudApp.access, "forget", { query: "lisinopril", dry_run: true });
     expect(forgetDry.total_matches).toBe(0);
@@ -203,6 +212,8 @@ describe("private areas and per-app OAuth grant policies", () => {
     expect(propTools).not.toContain("forget");
     expect(propTools).not.toContain("bulk_remember");
     expect(propTools).not.toContain("set_memory_area");
+    expect(propTools).not.toContain("set_memory_type");
+    expect(propTools).not.toContain("archive_memory");
     expect(propTools).not.toContain("refresh_area_summary");
 
     const saved = await callTool(w, propApp.access, "remember", {

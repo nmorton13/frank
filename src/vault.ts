@@ -718,9 +718,10 @@ export class MemoryVault extends DurableObject<Env> {
   }
 
   /** Archive an active/proposed memory to superseded history without hard-deleting it or re-embedding. */
-  async archiveMemory(id: string, actor = "ui") {
+  async archiveMemory(id: string, actor = "ui", opts?: { excludeAreas?: string[] }) {
     const m = this.get(id);
-    if (!m) return { ok: false, error: "not found" };
+    const excluded = new Set(opts?.excludeAreas ?? []);
+    if (!m || (excluded.size > 0 && (m.area === null ? excluded.has("general") : excluded.has(m.area)))) return { ok: false, error: "not found" };
     if (m.status === "rejected") return { ok: false, error: "cannot archive a rejected memory" };
     if (m.status === "superseded") return { ok: true, id, status: "superseded" };
     const t = now();
@@ -865,10 +866,11 @@ export class MemoryVault extends DurableObject<Env> {
     id: string,
     patch: { content?: string; type?: string; source_date?: string | null },
     actor = "ui",
-    opts?: { sourceIdentity?: string },
+    opts?: { sourceIdentity?: string; excludeAreas?: string[] },
   ) {
     const m = this.get(id);
-    if (!m) return { ok: false, error: "not found" };
+    const excluded = new Set(opts?.excludeAreas ?? []);
+    if (!m || (excluded.size > 0 && (m.area === null ? excluded.has("general") : excluded.has(m.area)))) return { ok: false, error: "not found" };
     const content = (patch.content ?? m.content).trim();
     if (!content) return { ok: false, error: "content is empty" };
     // Only new text is held to the length limit, so an older long memory can still change type.

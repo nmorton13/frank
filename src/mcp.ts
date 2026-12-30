@@ -338,6 +338,26 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
       }),
     }, async ({ id, area }) => json(await vault.setMemoryArea(id, area, actor, { excludeAreas })));
 
+    server.registerTool("set_memory_type", {
+      title: "Set memory type",
+      description: t("Change a memory's type in place (fact | preference | avoid | decision | note | project) without rewriting content, re-embedding, or losing confirmation/history. Only call this when {owner} asks you to re-type or fix a mis-typed memory—do not bulk-reclassify unprompted."),
+      inputSchema: z.object({
+        id: z.string().min(1).describe("Memory id to re-type"),
+        type: typeEnum.describe("Target memory type: fact | preference | avoid | decision | note | project"),
+      }),
+    }, async ({ id, type }) => {
+      const r = await vault.updateMemory(id, { type }, actor, { excludeAreas });
+      return json(r.ok ? { ok: true, id, type } : r);
+    });
+
+    server.registerTool("archive_memory", {
+      title: "Archive memory",
+      description: t("Archive an outdated active or proposed memory into superseded history without hard-deleting it or adding a forget exclusion. Hidden from active recall immediately and cleaned up by normal history retention. Only call this when {owner} asks you to archive or retire outdated state—do not archive unprompted."),
+      inputSchema: z.object({
+        id: z.string().min(1).describe("Memory id to archive"),
+      }),
+    }, async ({ id }) => json(await vault.archiveMemory(id, actor, { excludeAreas })));
+
     server.registerTool("refresh_area_summary", {
       title: "Refresh area summary",
       description: t("Regenerate an area's living summary immediately (and optionally its one-line description with refresh_description: true). Useful after re-filing memories or when an area's summary looks stale or inaccurate."),

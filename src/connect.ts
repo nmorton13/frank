@@ -50,7 +50,7 @@ Use frank-memory (MCP server at ${mcp}) as my durable shared memory and skills v
 
 ## 3. Start using the vault
 
-Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`log_session\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`report_outcome\`, \`set_memory_area\`, \`refresh_area_summary\`, \`forget\`, \`get_skill\`, \`propose_skill\`, \`create_handoff\`, \`list_handoffs\`, \`claim_handoff\`, \`release_handoff\`, \`complete_handoff\` — or a smaller subset if {owner} chose \`propose-only\` or \`read-only\` access):
+Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`log_session\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`report_outcome\`, \`set_memory_area\`, \`set_memory_type\`, \`archive_memory\`, \`refresh_area_summary\`, \`forget\`, \`get_skill\`, \`propose_skill\`, \`create_handoff\`, \`list_handoffs\`, \`claim_handoff\`, \`release_handoff\`, \`complete_handoff\` — or a smaller subset if {owner} chose \`propose-only\` or \`read-only\` access):
 
 1. Call \`get_operating_guide\` and follow it. It is the vault's approved standing guidance.
 2. Run the **first-session import** (section 4) if \`bulk_remember\` is available.
