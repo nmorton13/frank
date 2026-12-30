@@ -5,7 +5,7 @@ import {
   Backup, contentHash, AREA_SUMMARY_MIN_MEMORIES, deriveEventBounds, fillOwner, inferDirectProvenance, isMemoryType,
   isValidTimezone, looksLikeSecret, MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne,
   normalizeArea, normalizeTag, parseQuality, parseRetentionDays, pickArea, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
-  qualityPrompt, resolveArea, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex,
+  qualityPrompt, resolveArea, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex, withClient,
 } from "./helpers";
 import { backendSummary, resolveAiTarget, runChat, useSqliteVectors } from "./vault/ai";
 import {
@@ -38,6 +38,12 @@ import {
 import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerge, undoMerge as doUndoMerge } from "./vault/merge";
 import { recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
+import {
+  approveHandoff as doApproveHandoff, cancelHandoff as doCancelHandoff, claimHandoff as doClaimHandoff,
+  cleanupRelay, completeHandoffPrepare, countVisibleHandoffs as doCountVisibleHandoffs,
+  createHandoff as doCreateHandoff, deleteHandoff as doDeleteHandoff, finishCompleteHandoff,
+  listHandoffs as doListHandoffs, releaseHandoff as doReleaseHandoff, sweepHandoffs, type RelayCaller,
+} from "./vault/relay";
 import {
   CONFLICTS_SQL, DiagnosticsDeps, doctorVault, ELIGIBLE_AREA_SQL, FLAGGED_SQL, healthStatus as getHealthStatus,
   repairDoctorVault, STALE_PROJECT_SQL,
@@ -1147,11 +1153,17 @@ export class MemoryVault extends DurableObject<Env> {
     }
     const sessions = sessCut ? expireSessions(this.sql, sessCut) : 0;
     const staged = stagedCut ? expireStaged(this.sql, stagedCut) : 0;
+    const relay = cleanupRelay(this.sql, nowMs);
     this.queueIndex(superseded); // rejected rows already have no vectors
     await this.syncIndex(superseded);
-    const result = { at: t, superseded: superseded.length, rejected: rejected.length, rejected_skills, audit, sessions, staged };
+    const result = {
+      at: t, superseded: superseded.length, rejected: rejected.length, rejected_skills, audit, sessions, staged,
+      handoffs_expired: relay.handoffs_expired, handoffs_closed_deleted: relay.handoffs_closed_deleted,
+    };
     setSetting(this.sql, "last_cleanup", JSON.stringify(result));
-    if (superseded.length || rejected.length || rejected_skills || audit || sessions || staged) this.audit("cleanup", null, actor, result);
+    if (superseded.length || rejected.length || rejected_skills || audit || sessions || staged || relay.handoffs_expired || relay.handoffs_closed_deleted) {
+      this.audit("cleanup", null, actor, result);
+    }
     return { ok: true, ...result };
   }
   async setApprovalMode(mode: string, actor = "ui") {
@@ -1297,4 +1309,89 @@ export class MemoryVault extends DurableObject<Env> {
   async approveSkill(id: string, overrides?: Parameters<typeof doApproveSkill>[2], actor = "ui") { return doApproveSkill(this.sql, id, overrides, actor); }
   async rejectSkill(id: string, actor = "ui") { return doRejectSkill(this.sql, id, actor); }
   async deleteSkill(id: string, actor = "ui") { return doDeleteSkill(this.sql, id, actor); }
+
+  // ---------- Agent Relay (delegated to ./vault/relay.ts) ----------
+  private relayCaller(input: Partial<RelayCaller> & { actor?: string } = {}): RelayCaller {
+    return {
+      actor: input.actor ?? "ui",
+      client: input.client ?? null,
+      sourceIdentity: input.sourceIdentity ?? null,
+      grantId: input.grantId ?? null,
+      isOwner: input.isOwner ?? (input.actor === "ui" || !input.actor),
+      excludeAreas: input.excludeAreas,
+      deniedSkills: input.deniedSkills,
+      writeMode: input.writeMode ?? "default",
+      ownerName: input.ownerName ?? this.env.OWNER_NAME ?? null,
+    };
+  }
+  async createHandoff(input: Parameters<typeof doCreateHandoff>[1], caller: Partial<RelayCaller> = {}) {
+    return doCreateHandoff(this.sql, input, this.relayCaller(caller));
+  }
+  async countVisibleHandoffs(caller: Partial<RelayCaller> = {}) {
+    return doCountVisibleHandoffs(this.sql, this.relayCaller(caller));
+  }
+  async listHandoffs(input: Parameters<typeof doListHandoffs>[1] = {}, caller: Partial<RelayCaller> = {}) {
+    return doListHandoffs(this.sql, input, this.relayCaller(caller));
+  }
+  async claimHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doClaimHandoff(this.sql, id, this.relayCaller(caller));
+  }
+  async releaseHandoff(input: { id?: string; claim_token?: string }, caller: Partial<RelayCaller> = {}, opts: { ownerOverride?: boolean } = {}) {
+    return doReleaseHandoff(this.sql, input, this.relayCaller(caller), opts);
+  }
+  async completeHandoff(
+    input: { id?: string; claim_token?: string; result?: string; memories?: unknown },
+    caller: Partial<RelayCaller> = {},
+    opts: { ownerOverride?: boolean } = {},
+  ) {
+    const who = this.relayCaller(caller);
+    const prepared = completeHandoffPrepare(this.sql, input, who, opts);
+    if (!prepared.ok) return prepared;
+    const proposals: unknown[] = [];
+    const storedIds: string[] = [];
+    const memSource = who.isOwner ? who.actor : withClient("handoff", who.client ?? undefined);
+    for (const mem of prepared.memories) {
+      const saved = await this.remember({
+        ...mem,
+        actor: who.actor,
+        source: memSource,
+        sourceIdentity: who.sourceIdentity ?? undefined,
+        isOwnerUi: !!(who.isOwner && who.actor === "ui"),
+        skipQualityGate: !!who.isOwner,
+        excludeAreas: who.excludeAreas,
+        grantId: who.grantId ?? undefined,
+        ...(who.writeMode === "propose_only" ? { status: "proposed", canCorroborate: false } : {}),
+      });
+      proposals.push(saved);
+      if (saved.ok && saved.id && saved.status !== "not_stored") storedIds.push(saved.id);
+    }
+    // Re-check live grant revocation/policy after async remember() calls before finalizing.
+    let finalWho = who;
+    if (who.grantId && !who.isOwner) {
+      if (this.sql.exec(`SELECT 1 FROM revoked_grants WHERE grant_id = ? LIMIT 1`, who.grantId).toArray().length > 0) {
+        return { ok: false as const, error: "unauthorized" };
+      }
+      const livePol = doResolveEffectivePolicy(this.sql, who.grantId, {
+        displayName: who.client ?? null,
+        writeMode: (who.writeMode as "default" | "propose_only" | "read_only" | undefined) ?? "default",
+      });
+      if (livePol.writeMode === "read_only") return { ok: false as const, error: "not available" };
+      finalWho = { ...who, excludeAreas: livePol.excludedAreas, deniedSkills: livePol.deniedSkills, writeMode: livePol.writeMode };
+    }
+    const finished = finishCompleteHandoff(this.sql, prepared.id, prepared.claim_token, prepared.result, storedIds, finalWho, opts);
+    if (!finished.ok) return finished;
+    return { ...finished, proposals };
+  }
+  async approveHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doApproveHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));
+  }
+  async cancelHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doCancelHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));
+  }
+  async deleteHandoff(id: string, caller: Partial<RelayCaller> = {}) {
+    return doDeleteHandoff(this.sql, id, this.relayCaller({ ...caller, isOwner: true, actor: caller.actor ?? "ui" }));
+  }
+  async sweepHandoffs() {
+    return sweepHandoffs(this.sql);
+  }
 }

@@ -83,8 +83,8 @@ describe("restore non-empty guard covers every owner table it deletes", () => {
     expect([...RESTORE_CLEARED_ONLY_TABLES], [
       "RESTORE_CLEARED_ONLY_TABLES changed.",
       "Content tables belong in RESTORE_GUARDED_TABLES so a non-empty one blocks restore.",
-      "Only derived queues (memory_tags, jobs, merge_checked) and logs that a new vault already has or that must not block restore (guide_history, audit) belong here.",
-    ].join(" ")).toEqual(["memory_tags", "guide_history", "audit", "jobs", "merge_checked"]);
+      "Only derived queues (memory_tags, jobs, merge_checked), logs that a new vault already has or that must not block restore (guide_history, audit), and temporary relay handoffs that backups do not restore (handoffs) belong here.",
+    ].join(" ")).toEqual(["memory_tags", "guide_history", "audit", "jobs", "merge_checked", "handoffs"]);
   });
 
   it("clears memory_corroborations on replace=1 and rolls back cleanly on a failing restore", async () => {

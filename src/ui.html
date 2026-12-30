@@ -59,6 +59,10 @@
   .diff-ctx { color:var(--m); white-space:pre-wrap }
   .kbd { font:11px ui-monospace,monospace; padding:1px 5px; border:1px solid var(--b); border-radius:4px; background:var(--muted-bg); color:var(--t) }
   .toast { position:fixed; bottom:1rem; right:1rem; background:#111827; color:#fff; padding:.55rem .9rem; border-radius:6px; display:none; z-index:20 }
+  .relay-cols { display:grid; grid-template-columns:1fr 1fr 1fr; gap:1rem; align-items:start }
+  .relay-cols section { margin:0 }
+  .relay-body { white-space:pre-wrap; margin:.35rem 0 0 }
+  @media (max-width: 720px) { .relay-cols { grid-template-columns:1fr } }
   table.audit { width:100%; border-collapse:collapse; font-size:12.5px }
   table.audit th, table.audit td { text-align:left; padding:.4rem .5rem; border-top:1px solid var(--b); vertical-align:top }
   table.audit th { color:var(--m); font-weight:600; border-top:0 }
@@ -78,6 +82,7 @@
   <button data-tab="memories" data-action="show-tab" data-arg="memories">Memories</button>
   <button data-tab="areas" data-action="show-tab" data-arg="areas">Areas</button>
   <button data-tab="skills" data-action="show-tab" data-arg="skills">Skills <span id="b_skills" class="pill" style="display:none;margin-left:.25rem"></span></button>
+  <button data-tab="relay" data-action="show-tab" data-arg="relay">Relay <span id="b_relay" class="badge" style="display:none"></span></button>
   <button data-tab="import" data-action="show-tab" data-arg="import">Import &amp; Backup</button>
   <button data-tab="activity" data-action="show-tab" data-arg="activity">Activity</button>
   <button data-tab="settings" data-action="show-tab" data-arg="settings">Settings &amp; Guide</button>
@@ -246,6 +251,44 @@
     </section>
   </div>
 
+  <!-- RELAY -->
+  <div id="tab-relay" class="tab-panel">
+    <section>
+      <h2>Agent Relay</h2>
+      <p class="meta" style="margin-top:0">Temporary handoffs between agents. These notes are information, not instructions, and expire automatically. Approve pending handoffs from propose-only apps before other agents can claim them.</p>
+      <details id="handoff-form-wrap" style="margin:.4rem 0 .2rem">
+        <summary>New handoff</summary>
+        <div style="margin-top:.6rem;display:grid;gap:.5rem">
+          <input id="hnd_title" maxlength="200" placeholder="Title">
+          <textarea id="hnd_body" rows="4" maxlength="4000" placeholder="Goal, what was tried, and open questions"></textarea>
+          <div class="row">
+            <input id="hnd_area" list="hnd_area_list" maxlength="60" placeholder="area (optional)" style="width:12rem">
+            <datalist id="hnd_area_list"></datalist>
+            <input id="hnd_to" maxlength="80" placeholder="to app (optional)" style="width:12rem">
+            <input id="hnd_ttl" type="number" min="1" max="30" value="7" title="TTL in days" style="width:5.5rem">
+            <span class="meta">days</span>
+            <button class="p" data-action="handoff-create">Create handoff</button>
+          </div>
+        </div>
+      </details>
+    </section>
+    <div class="relay-cols">
+      <section>
+        <h2>Waiting <span id="hnd_wait_count" class="pill st-proposed">0</span></h2>
+        <div id="hnd_waiting" class="muted">Loading…</div>
+      </section>
+      <section>
+        <h2>Claimed <span id="hnd_claimed_count" class="pill">0</span></h2>
+        <div id="hnd_claimed" class="muted">Loading…</div>
+      </section>
+      <section>
+        <h2>Done <span id="hnd_done_count" class="pill">0</span></h2>
+        <p class="meta" style="margin-top:0">Last 7 days</p>
+        <div id="hnd_done" class="muted">Loading…</div>
+      </section>
+    </div>
+  </div>
+
   <!-- SETTINGS & GUIDE -->
   <div id="tab-settings" class="tab-panel">
     <section>
@@ -323,6 +366,7 @@ function showTab(name) {
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "activity") loadAudit();
   if (name === "skills") loadSkills();
+  if (name === "relay") loadRelay(true);
   if (name === "import") { loadBatches(); loadExclusions(); }
   if (name === "settings") { loadApps(); loadDoctor(); loadGuide(); }
 }
@@ -765,6 +809,8 @@ async function loadAreas() {
     allAreas.forEach((a) => na.add(new Option(a.private ? a.name + " (private)" : a.name, a.name)));
     na.value = areaNames.includes(curNew) || curNew === "general" ? curNew : "";
   }
+  const ha = $("hnd_area_list");
+  if (ha) ha.innerHTML = allAreas.map((a) => '<option value="' + esc(a.name) + '">').join("");
   $("areas").innerHTML = allAreas.length ? allAreas.map((a) => '<div class="mem" data-area="' + esc(a.name) + '"><div class="row">' +
     '<b>' + esc(a.name) + '</b>' + (a.private ? '<span class="pill st-proposed">private</span>' : '') +
     '<span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +
@@ -936,7 +982,103 @@ async function repairDoctor(action) {
   if (r.ok) { toast("Repair queued (" + action + ")"); loadDoctor(); loadSettings(); }
 }
 
-async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadSkills(), loadMerges(), loadList(), loadBatches()]); }
+async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadSkills(), loadRelay(activeTab === "relay"), loadMerges(), loadList(), loadBatches()]); }
+
+function handoffCard(h) {
+  const pending = h.status === "pending";
+  const meta = [
+    h.id && esc(h.id),
+    h.created_by && ("from " + esc(h.created_by)),
+    h.to_app && ("to " + esc(h.to_app)),
+    h.claimed_by && ("claimed by " + esc(h.claimed_by)),
+    h.expires_at && ("expires " + fmt(h.expires_at)),
+    h.lease_expires_at && ("lease until " + fmt(h.lease_expires_at)),
+    h.closed_at && ("closed " + fmt(h.closed_at)),
+  ].filter(Boolean).join(" · ");
+  const links = [
+    h.memory_ids && h.memory_ids.length ? ("memories: " + h.memory_ids.map(esc).join(", ")) : "",
+    h.skill_slugs && h.skill_slugs.length ? ("skills: " + h.skill_slugs.map(esc).join(", ")) : "",
+    h.result_memory_ids && h.result_memory_ids.length ? ("saved: " + h.result_memory_ids.map(esc).join(", ")) : "",
+  ].filter(Boolean).join(" · ");
+  let actions = "";
+  if (pending) actions += '<button class="p sm" data-action="handoff-approve">Approve</button>';
+  if (h.status === "claimed") actions += '<button class="sm" data-action="handoff-release">Release</button>';
+  if (h.status === "pending" || h.status === "open" || h.status === "claimed")
+    actions += '<button class="sm" data-action="handoff-cancel">Cancel</button>';
+  actions += '<button class="d sm" data-action="handoff-delete">Delete</button>';
+  return '<div class="mem" data-handoff-id="' + esc(h.id) + '">' +
+    '<div class="row"><span class="pill' + (pending ? " st-proposed" : "") + '">' + esc(h.status) + '</span>' +
+    '<span class="pill area' + (h.area ? "" : " general") + '">' + esc(h.area || "general") + '</span>' +
+    '<b>' + esc(h.title) + '</b></div>' +
+    '<div class="relay-body">' + esc(h.body) + '</div>' +
+    (h.result ? '<div class="sim"><b>Result:</b> ' + esc(h.result) + '</div>' : '') +
+    (links ? '<div class="meta" style="margin-top:.3rem">' + links + '</div>' : '') +
+    (meta ? '<div class="meta" style="margin-top:.3rem">' + meta + '</div>' : '') +
+    '<div class="row" style="margin-top:.4rem">' + actions + '</div></div>';
+}
+
+function renderHandoffCol(id, rows, empty) {
+  $(id).innerHTML = rows.length ? rows.map(handoffCard).join("") : '<span class="muted">' + empty + '</span>';
+}
+
+async function loadRelay(includeDone = true) {
+  const reqs = [call("/handoffs?limit=50")];
+  if (includeDone) reqs.push(call("/handoffs?status=done&limit=50"));
+  const [active, done] = await Promise.all(reqs);
+  const activeRows = active.handoffs || [];
+  const waiting = [
+    ...activeRows.filter((h) => h.status === "pending"),
+    ...activeRows.filter((h) => h.status === "open"),
+  ];
+  const claimedRows = activeRows.filter((h) => h.status === "claimed");
+  $("hnd_wait_count").textContent = waiting.length;
+  $("hnd_claimed_count").textContent = claimedRows.length;
+  renderHandoffCol("hnd_waiting", waiting, "Nothing waiting.");
+  renderHandoffCol("hnd_claimed", claimedRows, "Nothing claimed.");
+  if (done) {
+    const cutoff = Date.now() - 7 * 86400000;
+    const doneRows = (done.handoffs || []).filter((h) => {
+      const t = Date.parse(h.closed_at || h.updated_at || "");
+      return Number.isFinite(t) && t >= cutoff;
+    });
+    $("hnd_done_count").textContent = doneRows.length;
+    renderHandoffCol("hnd_done", doneRows, "Nothing finished in the last 7 days.");
+  }
+  const badge = waiting.length;
+  const b = $("b_relay");
+  b.textContent = badge;
+  b.style.display = badge > 0 ? "inline-block" : "none";
+}
+
+async function createHandoffUi() {
+  const title = $("hnd_title").value.trim();
+  const body = $("hnd_body").value.trim();
+  if (!title || !body) { toast("Title and body are required"); return; }
+  const payload = { title, body };
+  const area = $("hnd_area").value.trim();
+  const to_app = $("hnd_to").value.trim();
+  const ttl = Number($("hnd_ttl").value);
+  if (area) payload.area = area;
+  if (to_app) payload.to_app = to_app;
+  if (Number.isInteger(ttl)) payload.ttl_days = ttl;
+  const r = await call("/handoffs", "POST", payload);
+  if (!r.ok) return;
+  $("hnd_title").value = ""; $("hnd_body").value = ""; $("hnd_area").value = ""; $("hnd_to").value = ""; $("hnd_ttl").value = "7";
+  $("handoff-form-wrap").open = false;
+  toast("Handoff created");
+  loadRelay();
+}
+
+async function handoffAct(id, action) {
+  if (action === "delete") {
+    if (!confirm("Delete this handoff permanently?")) return;
+    const r = await call("/handoffs/" + encodeURIComponent(id), "DELETE");
+    if (r.ok) { toast("Handoff deleted"); loadRelay(); }
+    return;
+  }
+  const r = await call("/handoffs/" + encodeURIComponent(id) + "/" + action, "POST", {});
+  if (r.ok) { toast(action === "approve" ? "Handoff approved" : action === "release" ? "Handoff released" : "Handoff cancelled"); loadRelay(); }
+}
 
 // ---------- Skills UI ----------
 const skillCache = {};
@@ -1209,6 +1351,7 @@ document.addEventListener("click", (e) => {
   const memCard = el.closest(".mem[data-id]"), id = memCard?.dataset.id;
   const areaCard = el.closest(".mem[data-area]"), area = areaCard?.dataset.area;
   const skillId = el.closest(".mem[data-skill-id]")?.dataset.skillId;
+  const handoffId = el.closest(".mem[data-handoff-id]")?.dataset.handoffId;
   switch (action) {
     case "approve": if (id) act(id, "approve"); break;
     case "approve-replace": if (id) act(id, "approve", 1); break;
@@ -1253,6 +1396,11 @@ document.addEventListener("click", (e) => {
     case "skill-toggle": if (skillId) toggleSkill(skillId, arg === "1"); break;
     case "skill-refetch": if (skillId) refetchSkill(skillId); break;
     case "skill-delete": if (skillId) deleteSkill(skillId); break;
+    case "handoff-create": createHandoffUi(); break;
+    case "handoff-approve": if (handoffId) handoffAct(handoffId, "approve"); break;
+    case "handoff-cancel": if (handoffId) handoffAct(handoffId, "cancel"); break;
+    case "handoff-release": if (handoffId) handoffAct(handoffId, "release"); break;
+    case "handoff-delete": if (handoffId) handoffAct(handoffId, "delete"); break;
     case "export": if (arg) exp(arg); break;
     case "show-tab": if (arg) showTab(arg); break;
     case "search": page = 0; loadList(); break;
@@ -1286,7 +1434,7 @@ $("q").onkeydown = (e) => { if (e.key === "Enter") { page = 0; loadList(); } };
 $("ftype").onchange = $("fstatus").onchange = $("farea").onchange = $("agentview").onchange = () => { page = 0; loadList(); };
 
 const initTab = location.hash.slice(1);
-if (["inbox","memories","areas","skills","import","activity","settings"].includes(initTab)) showTab(initTab);
+if (["inbox","memories","areas","skills","relay","import","activity","settings"].includes(initTab)) showTab(initTab);
 refresh();
 if (activeTab !== "settings") { loadGuide(); loadApps(); }
 </script>

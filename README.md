@@ -2,11 +2,11 @@
 
 **Shared memory and skills for all your AI agents.**
 
-Connect any AI agent over MCP so they all share the same memories, context, and reusable skills.
+Connect any AI agent over MCP so they all share the same memories, context, reusable skills, and temporary handoffs.
 
 Run it **in your own Cloudflare account** (light personal use fits in the free tier) or **100% locally** on your machine with any OpenAI-compatible local model server.
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Architecture](ARCHITECTURE.md)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Agent Relay](#agent-relay) · [Architecture](ARCHITECTURE.md)
 
 ---
 
@@ -30,6 +30,7 @@ Every AI app keeps its own siloed memory. Your coding agent knows your repos, yo
 Frank sits in the middle as a single MCP server you own:
 
 - **Shared memory across every agent:** Recall and save durable facts, preferences, decisions, and project state from any MCP-compatible client.
+- **Agent Relay handoffs:** Leave temporary, expiring notes so another agent can finish unfinished work, without turning the vault into a to-do list.
 - **One home for your skills:** Curate `SKILL.md` playbooks once and share them across every agent via **Skills over MCP** (`skill://`), MCP Prompts, and `get_skill`.
 - **Private areas & per-app permissions:** Mark sensitive areas (like `health`) as **Private** so they stay invisible to cloud apps and only open up to the specific agents you choose.
 - **Recall by meaning, keywords, tags, and dates:** Ask naturally (*"What did we decide about backups last October?"*) or filter by exact `after`/`before` dates; optional relevance judging keeps unrelated noise out.
@@ -49,6 +50,7 @@ Frank sits in the middle as a single MCP server you own:
              │           Frank           │
              │  • Memories & Areas       │
              │  • Skills (SKILL.md)      │
+             │  • Agent Relay handoffs   │
              │  • Per-App Permissions    │
              │  • Web Dashboard          │
              └─────────────┬─────────────┘
@@ -73,8 +75,8 @@ Frank is built around **your vault, your rules**:
 - **Private areas (default-deny):** Mark any area (such as `health`) as **Private** in the **Areas** tab. Private areas are hidden from *all* connected apps by default—including new apps you connect later—and never receive background auto-labeled memories. Enable a private area only for the specific app(s) you trust under **Settings → Connected apps → Permissions**.
 - **Per-app access levels:** Set each app on approval (or anytime later) to:
   - **Default** — follows your vault's `review` or `auto` approval mode.
-  - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the app can still flag outdated or helpful memories.
-  - **Read only** — can recall memories and load skills, cannot write, propose, or report outcomes.
+  - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), new Agent Relay handoffs land as `pending` in **Relay** until approved (and completion memories stay `proposed`), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the app can still flag outdated or helpful memories.
+  - **Read only** — can recall memories, load skills, and list handoffs (`list_handoffs`), cannot write, propose, claim/complete handoffs, or report outcomes.
 - **Write guardrails:** Heuristic secret detection turns away obvious credentials automatically, a write-time quality check rejects disposable work logs, and every change is logged in the Activity tab.
 
 ---
@@ -90,6 +92,16 @@ Frank exposes enabled skills through three layers simultaneously so every client
 3. **Operating Guide & `get_skill`:** Lists enabled skills at the top of `get_operating_guide` and loads full instructions on demand via `get_skill(slug)`.
 
 You can also hide specific skills per connected app under **Settings → Connected apps → Permissions**.
+
+---
+
+## Agent Relay
+
+Handoffs are a temporary workspace for unfinished work between agents: a goal, what was tried, open questions, and optional linked memory IDs and skill slugs. They live outside `memories`, expire (7 days by default), and are **information, not instructions**. Only the Operating Guide and approved skills count as instructions.
+
+- Agents use `create_handoff`, `list_handoffs`, `claim_handoff`, `complete_handoff`, and `release_handoff`. Claims are atomic and leased for 4 hours. `get_operating_guide` shows a 1-line count at the top whenever open or claimed handoffs are waiting so empty sessions don't need an extra tool call.
+- Propose-only apps create `pending` handoffs that wait in the dashboard **Relay** tab until you approve them. Read-only apps can list handoffs.
+- Review Waiting (`pending` + `open`), Claimed, and Done (last 7 days) in **Relay**. Deep-link with `#relay`.
 
 ---
 
@@ -264,7 +276,8 @@ Hand any agent your `/connect` URL and tell it to follow the instructions there.
 **Example — date-aware recall:** Ask any connected agent *"What did we decide about database backups last October?"*, or query with explicit `YYYY-MM-DD` date bounds from the CLI:
 
 ```bash
-node scripts/fm.mjs recall "database backups" \
+FM_URL=https://memory.example.com \
+  node scripts/fm.mjs recall "database backups" \
   --after 2026-10-01 \
   --before 2026-10-31 \
   --json
@@ -297,7 +310,7 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 
 ## Backups & Scripts
 
-- **One-click backup & restore:** Download a complete JSON backup (`GET /api/backup`, or `?embeddings=0` for a smaller file) from the **Import & Backup** tab. Modern backups include memories, history, event dates, corroboration evidence, areas, skills, retained session dumps, and settings (treat backup files as sensitive; OAuth grants and per-instance grant policies are not exported and must be reconnected/reconfigured on a new instance). Restoring (`POST /api/restore`) refuses to overwrite a non-empty vault unless you pass `?replace=1`—always download a backup of an occupied vault first. Cross-mode restores between Cloudflare and local mode automatically re-embed if your embedding model changed.
+- **One-click backup & restore:** Download a complete JSON backup (`GET /api/backup`, or `?embeddings=0` for a smaller file) from the **Import & Backup** tab. Modern backups include memories, history, event dates, corroboration evidence, areas, skills, retained session dumps, and settings (treat backup files as sensitive; OAuth grants, per-instance grant policies, and temporary Agent Relay handoffs are not exported, and existing handoffs are cleared on restore). Restoring (`POST /api/restore`) refuses to overwrite a non-empty vault unless you pass `?replace=1`—always download a backup of an occupied vault first. Cross-mode restores between Cloudflare and local mode automatically re-embed if your embedding model changed.
 - **Automated off-Cloudflare backups:** Pair `scripts/backup.sh` (using an Access service token) with `scripts/prune-backups.sh ~/backups 30` in `cron` or `launchd`.
 
 <details>

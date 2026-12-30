@@ -29,14 +29,25 @@ class SqlStorage {
         if (typeof b === "string" && new TextEncoder().encode(b).length > MAX_LIKE_PATTERN_BYTES) throw new Error("LIKE or GLOB pattern too complex");
     }
     let rows: Record<string, unknown>[] = [];
+    let rowsWritten = 0;
     if (!bindings.length && /;\s*\S/.test(query)) this.db.exec(query);
-    else rows = (this.db.prepare(query).all(...(bindings.map(toNode) as any[])) as Record<string, unknown>[]).map(fromNode);
+    else {
+      const stmt = this.db.prepare(query);
+      const returnsRows = /^\s*(SELECT|PRAGMA|WITH|EXPLAIN)\b/i.test(query) || /\bRETURNING\b/i.test(query);
+      if (returnsRows) {
+        rows = (stmt.all(...(bindings.map(toNode) as any[])) as Record<string, unknown>[]).map(fromNode);
+      } else {
+        const info = stmt.run(...(bindings.map(toNode) as any[])) as { changes?: number };
+        rowsWritten = Number(info.changes ?? 0);
+      }
+    }
     return {
       toArray: () => rows,
       one: () => {
         if (rows.length !== 1) throw new Error(`expected exactly one row, got ${rows.length}`);
         return rows[0];
       },
+      rowsWritten,
       [Symbol.iterator]: () => rows[Symbol.iterator](),
     };
   }
@@ -69,7 +80,7 @@ export function vectorNear(base: number[], sim: number, salt = "x"): number[] {
   return u.map((x, i) => sim * x + Math.sqrt(1 - sim * sim) * (perp[i] / np));
 }
 
-export function createVault(opts: { approvalMode?: "review" | "auto"; db?: DatabaseSync } = {}) {
+export function createVault(opts: { approvalMode?: "review" | "auto"; db?: DatabaseSync; env?: Record<string, unknown> } = {}) {
   const db = opts.db ?? new DatabaseSync(":memory:");
   const sql = new SqlStorage(db);
   const vectorsById = new Map<string, number[]>();
@@ -186,7 +197,7 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
     },
     blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
   };
-  const vault = new MemoryVault(ctx as any, { AI, VECTORIZE, OWNER_NAME: "Sam" } as any);
+  const vault = new MemoryVault(ctx as any, { AI, VECTORIZE, OWNER_NAME: "Sam", ...opts.env } as any);
   if (opts.approvalMode) db.prepare(`UPDATE settings SET value = ? WHERE key = 'approval_mode'`).run(opts.approvalMode);
 
   return {
