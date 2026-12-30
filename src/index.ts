@@ -406,6 +406,59 @@ async function api(
       },
     });
   }
+  // Agent Relay (owner / service-token; Access-protected). Private areas are visible here.
+  const ownerRelay = {
+    actor: apiActor,
+    isOwner: true,
+    writeMode: "default" as const,
+    ownerName: env.OWNER_NAME ?? null,
+  };
+  if (p === "/handoffs" && m === "GET") {
+    const listed = await vault.listHandoffs({
+      status: qp.get("status") || undefined,
+      area: qp.get("area") || undefined,
+      ...(qp.has("limit") ? { limit: intParam(qp.get("limit"), 20, 1, 50) } : {}),
+    }, ownerRelay);
+    return json(listed, listed.ok === false ? 400 : 200);
+  }
+  if (p === "/handoffs" && m === "POST") {
+    const b = await body();
+    const created = await vault.createHandoff({
+      title: b.title, body: b.body, area: b.area, to_app: b.to_app,
+      memory_ids: b.memory_ids, skill_slugs: b.skill_slugs, ttl_days: b.ttl_days,
+    }, ownerRelay);
+    return json(created, created.ok ? 200 : 400);
+  }
+  if ((r = p.match(/^\/handoffs\/([\w-]+)\/(approve|cancel|release|claim|complete)$/)) && m === "POST") {
+    if (r[2] === "approve") {
+      const res = await vault.approveHandoff(r[1], ownerRelay);
+      return json(res, res.ok ? 200 : 404);
+    }
+    if (r[2] === "cancel") {
+      const res = await vault.cancelHandoff(r[1], ownerRelay);
+      return json(res, res.ok ? 200 : 404);
+    }
+    if (r[2] === "claim") {
+      const res = await vault.claimHandoff(r[1], ownerRelay);
+      return json(res, res.ok ? 200 : 404);
+    }
+    if (r[2] === "complete") {
+      const b = await body();
+      const res = await vault.completeHandoff(
+        { id: r[1], claim_token: b.claim_token, result: b.result, memories: b.memories },
+        ownerRelay,
+        { ownerOverride: true },
+      );
+      const missing = res.error === "not available" || res.error === "not found";
+      return json(res, res.ok ? 200 : missing ? 404 : 400);
+    }
+    const res = await vault.releaseHandoff({ id: r[1] }, ownerRelay, { ownerOverride: true });
+    return json(res, res.ok ? 200 : 404);
+  }
+  if ((r = p.match(/^\/handoffs\/([\w-]+)$/)) && m === "DELETE") {
+    const res = await vault.deleteHandoff(r[1], ownerRelay);
+    return json(res, res.ok ? 200 : 404);
+  }
   return json({ error: "not found" }, 404);
 }
 

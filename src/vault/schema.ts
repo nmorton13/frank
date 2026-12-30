@@ -1,4 +1,4 @@
-// Durable Object SQLite schema and idempotent v1..v22 migrations.
+// Durable Object SQLite schema and idempotent v1..v24 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
 import { collapseVia, deriveEventBounds, ownerTagBlocklist, parseStoredTags } from "../helpers";
@@ -403,4 +403,34 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
     }
     sql.exec(`INSERT OR REPLACE INTO settings(key, value) VALUES ('migration_v23_event_dates', '1')`);
   }
+  // v24: Agent Relay temporary handoffs.
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS handoffs (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      area TEXT,
+      to_app TEXT,
+      memory_ids TEXT NOT NULL DEFAULT '[]',
+      skill_slugs TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('pending','open','claimed','done','cancelled','expired')),
+      created_by TEXT NOT NULL,
+      created_grant_id TEXT,
+      claimed_by TEXT,
+      claimed_grant_id TEXT,
+      claim_token TEXT,
+      claimed_at TEXT,
+      lease_expires_at TEXT,
+      result TEXT,
+      result_memory_ids TEXT NOT NULL DEFAULT '[]',
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      closed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_handoffs_area ON handoffs(area, status);
+    CREATE INDEX IF NOT EXISTS idx_handoffs_lease ON handoffs(status, lease_expires_at);
+  `);
 }

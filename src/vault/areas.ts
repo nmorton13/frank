@@ -10,6 +10,7 @@ import { runChat } from "./ai";
 import { embedTexts } from "./index-sync";
 import { deleteJob, enqueueHashJob, failJob, hasJob } from "./jobs";
 import { privateAreaNames, removeAreaFromPolicies, renameAreaInPolicies } from "./policies";
+import { removeAreaFromHandoffs, renameAreaInHandoffs } from "./relay";
 import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, audit, getMemory, getSetting, now, setSetting } from "./types";
 
 export interface AreaDeps {
@@ -427,6 +428,7 @@ export async function mergeArea(deps: AreaDeps, from: string, into: string, acto
   }
   const moved = sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE area = ?`, src).one().n as number;
   sql.exec(`UPDATE memories SET area = ? WHERE area = ?`, target, src);
+  renameAreaInHandoffs(sql, src!, target);
   sql.exec(`DELETE FROM areas WHERE name = ?`, src);
   renameAreaInPolicies(sql, src!, target, { isMerge: !!existing, intoPrivate: Boolean(existing ? existing.private : a.private) });
   setBlockedAreas(sql, blockedAreas(sql).filter((b) => b !== target));
@@ -441,6 +443,7 @@ export async function removeArea(deps: AreaDeps, name: string, actor = "ui") {
   if (!n || !sql.exec(`SELECT 1 FROM areas WHERE name = ?`, n).toArray().length) return { ok: false, error: `no area named ${name}` };
   const ids = sql.exec(`SELECT id FROM memories WHERE area = ?`, n).toArray().map((r) => r.id as string);
   sql.exec(`DELETE FROM areas WHERE name = ?`, n);
+  removeAreaFromHandoffs(sql, n);
   removeAreaFromPolicies(sql, n);
   setBlockedAreas(sql, [...blockedAreas(sql), n]);
   for (const id of ids) writeArea(sql, id, null, null, null);
