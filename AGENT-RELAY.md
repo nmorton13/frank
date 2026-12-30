@@ -6,7 +6,7 @@ Handoffs live outside `memories`, expire automatically (7 days by default), and 
 
 ---
 
-## How it works (in plain English)
+## How it works
 
 1. **Each agent wears its own name tag.**
    Every app you connect via OAuth gets its own revocable login and a **Display name** you control on the approval screen or in **Settings → Connected apps** (for example `ChatGPT`, `Claude Code`, `Cursor`, `Codex`).
