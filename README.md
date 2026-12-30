@@ -103,6 +103,7 @@ Handoffs are a temporary workspace for unfinished work between agents: a goal, w
 - Per-agent targeting uses each app's OAuth grant and **Display name** (set on the `/authorize` approval page or in **Settings → Connected apps**). If multiple stdio apps use `mcp-remote`, give each its own `MCP_REMOTE_CONFIG_DIR` so they get separate tokens instead of sharing one `MCP CLI Proxy` grant.
 - Propose-only apps create `pending` handoffs that wait in the dashboard **Relay** tab until you approve them. Read-only apps can list handoffs.
 - Review Waiting (`pending` + `open`), Claimed, and Done (last 7 days) in **Relay**. Deep-link with `#relay`.
+- See [AGENT-RELAY.md](AGENT-RELAY.md) for a plain-English walkthrough, a multi-agent example, and per-agent setup tips.
 
 ---
 
