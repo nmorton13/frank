@@ -6,7 +6,7 @@ Connect any AI agent over MCP so they all share the same memories, context, reus
 
 Run it **in your own Cloudflare account** (light personal use fits in the free tier) or **100% locally** on your machine with any OpenAI-compatible local model server.
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Agent Relay](#agent-relay) · [Architecture](ARCHITECTURE.md)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Memory Types & Stale Triage](#memory-types--stale-triage) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Agent Relay](#agent-relay) · [Architecture](ARCHITECTURE.md)
 
 ---
 
@@ -78,6 +78,39 @@ Frank is built around **your vault, your rules**:
   - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), new Agent Relay handoffs land as `pending` in **Relay** until approved (and completion memories stay `proposed`), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the agent can still flag outdated or helpful memories.
   - **Read only** — can recall memories, load skills, and list handoffs (`list_handoffs`), cannot write, propose, claim/complete handoffs, or report outcomes.
 - **Write guardrails:** Heuristic secret detection turns away obvious credentials automatically, a write-time quality check rejects disposable work logs, and every change is logged in the Activity tab.
+
+---
+
+## Memory Types & Stale Triage
+
+Frank separates durable knowledge from mutable project state so stable facts don't nag you and fast-changing status doesn't quietly rot:
+
+| Type | What belongs here | Goes stale? |
+|---|---|---|
+| `fact` | Durable facts about you, your setup, people, systems, and static project wiring (what a project is, URLs, auth/backup config, deploy commands, completed work). | Never |
+| `preference` | Working style, taste, and recurring preferences (with why and when they apply). | Never |
+| `avoid` | Anti-patterns, traps, and *"never do X here, do Y instead"* rules (surfaced even in large areas). | Never |
+| `decision` | Choices and their reasons (*"Chose X over Y because Z"*). | Never |
+| `note` | Reference context, experiment takeaways, or parked ideas worth keeping. | Never |
+| `project` | **Live mutable operational state** that git or repo files can't show (e.g. prod lags local `main`, a temporary rollback window, an external blocker). Keep at most one rolling `project` memory per active project and supersede it rather than stacking dated snapshots. | Yes (after 60 days untouched/uncorroborated, configurable in Settings) |
+
+Short-lived WIP, to-dos, and *"what's next"* notes belong in repo plans or **[Agent Relay](#agent-relay)** handoffs (which expire automatically after 7 days), not in durable memory.
+
+### Triaging stale `project` memories in the Inbox
+
+When an active, non-evergreen `project` memory goes untouched and uncorroborated past the stale window, it appears in **Inbox → Stale project memories** (and carries `stale: true` in agent recall). Each card gives you one-click actions:
+
+| Action | What it does | Goes stale again? | When to use it |
+|---|---|---|---|
+| **Still current** | Keeps `project` + `active` and resets the stale timer (and marks confirmed if unset). | Yes, after another window | Truly live, changing status you verified is still accurate right now. |
+| **Make fact** | Converts type `project` → `fact` without re-embedding. | Never | Durable wiring, links, setup, or completed work that was mis-typed as `project`. |
+| **Make note** | Converts type `project` → `note` without re-embedding. | Never | Background context, experiment findings, or parked ideas rather than live state. |
+| **Evergreen** | Keeps `project` + `active` and pins `evergreen` (can be unpinned later). | Never | You want it grouped under the `project` type filter without periodic check-ins. |
+| **Archive** | Marks `status = superseded` (hidden from active recall, kept in history until normal retention cleanup—default 365 days). | No | Used to be true, now outdated or overtaken (an older snapshot or shelved plan) where keeping history is nicer than hard-deleting. |
+| **Delete** | Hard-deletes immediately (no exclusion recorded). | No | Noise or disposable logs you never needed in the vault. |
+| **Forget** | Hard-deletes **and** records a content-hash exclusion. | No | Items you never want re-imported by future bulk imports. |
+
+You can also click the **type pill** on any memory card (in Inbox or Memories) to switch directly to any type (`fact`, `preference`, `avoid`, `decision`, `note`, `project`).
 
 ---
 

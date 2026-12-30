@@ -191,6 +191,7 @@ async function api(
   if ((r = p.match(/^\/memories\/([\w-]+)\/history$/)) && m === "GET") return json(await vault.getHistory(r[1]));
   if ((r = p.match(/^\/memories\/([\w-]+)\/touch$/)) && m === "POST") return json(await vault.touchMemory(r[1], "ui"));
   if ((r = p.match(/^\/memories\/([\w-]+)\/evergreen$/)) && m === "POST") return json(await vault.setEvergreen(r[1], Boolean((await body()).evergreen), "ui"));
+  if ((r = p.match(/^\/memories\/([\w-]+)\/archive$/)) && m === "POST") return json(await vault.archiveMemory(r[1], "ui"));
   if ((r = p.match(/^\/memories\/([\w-]+)\/outcome$/)) && m === "POST") {
     const b = await body();
     return json(await vault.reportOutcome(r[1], String(b.signal ?? "") as any, { reason: typeof b.reason === "string" ? b.reason : undefined, actor: "ui" }));

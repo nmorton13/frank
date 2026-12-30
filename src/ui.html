@@ -116,7 +116,7 @@
 
     <section>
       <h2>Stale project memories <span id="scount" class="pill st-stale">0</span></h2>
-      <p class="meta" style="margin-top:0">Non-evergreen active <code>project</code> memories untouched and uncorroborated for <span id="staledays-label">60</span>+ days. Confirm they are still current, mark evergreen so they never expire, edit, or delete outdated state.</p>
+      <p class="meta" style="margin-top:0">Non-evergreen active <code>project</code> memories untouched and uncorroborated for <span id="staledays-label">60</span>+ days. Confirm still current, convert static info to a fact or note, archive outdated state to history, mark evergreen, edit, or delete.</p>
       <div id="stale" class="muted">Loading…</div>
     </section>
   </div>
@@ -416,6 +416,9 @@ function memHtml(m, mode) {
   }
   if (mode === "stale" || isStale(m)) {
     actions += '<button class="p sm" data-action="touch">Still current</button>' +
+      '<button class="sm" title="Convert to durable fact (won\'t go stale)" data-action="retype" data-arg="fact">Make fact</button>' +
+      '<button class="sm" title="Convert to reference note (won\'t go stale)" data-action="retype" data-arg="note">Make note</button>' +
+      '<button class="sm" title="Archive to superseded history (hidden from active recall)" data-action="archive">Archive</button>' +
       '<button class="sm" title="Never flag this project memory as stale" data-action="evergreen" data-arg="1">Evergreen</button>';
   } else if (m.type === "project" && m.status === "active" && m.evergreen) {
     actions += '<button class="sm" title="Allow staleness checks again" data-action="evergreen" data-arg="0">Unpin evergreen</button>';
@@ -440,7 +443,7 @@ function memHtml(m, mode) {
     whyHtml = '<div class="row" style="margin-top:.25rem">' + parts + '</div>';
   }
   return '<div class="mem" data-id="' + esc(m.id) + '">' +
-    '<div class="row"><span class="pill">' + esc(m.type) + '</span><span class="pill st-' + esc(m.status) + '">' + esc(m.status) + '</span>' +
+    '<div class="row"><span class="pill mem-type" style="cursor:pointer" title="Type: ' + esc(m.type) + '. Click to change." data-action="pick-type">' + esc(m.type) + '</span><span class="pill st-' + esc(m.status) + '">' + esc(m.status) + '</span>' +
     (m.evergreen ? '<span class="pill area">evergreen</span>' : '') +
     (flagged ? '<span class="pill st-rejected">flagged</span>' : '') +
     (isStale(m) ? '<span class="pill st-stale">stale</span>' : '') +
@@ -668,7 +671,7 @@ function renderAudit() {
   const f = $("faudit").value;
   const match = (a) => {
     if (!f) return true;
-    if (f === "writes") return ["remember","update","approve","approve_merge","reject","delete","forget","confirm"].includes(a.action);
+    if (f === "writes") return ["remember","update","approve","approve_merge","reject","archive","delete","forget","confirm"].includes(a.action);
     if (f === "session") return a.action.startsWith("session") || a.action === "log_session";
     if (f === "merge") return a.action.startsWith("merge");
     if (f === "area") return a.action.startsWith("area");
@@ -957,6 +960,24 @@ async function undoMerge(id) {
 async function resolveConflict(id, action) {
   const r = await call("/memories/" + encodeURIComponent(id) + "/conflict", "POST", { action });
   if (r.ok) { toast(action === "dismiss" ? "Conflict dismissed" : "Conflict resolved"); refresh(); }
+}
+function pickType(id, card) {
+  const m = cache[id], chip = (card || document.querySelector('#tab-' + activeTab + ' [data-id="' + CSS.escape(id) + '"]'))?.querySelector(".mem-type");
+  if (!m || !chip) return;
+  const sel = document.createElement("select");
+  TYPES.forEach((t) => sel.add(new Option(t, t)));
+  sel.value = m.type;
+  chip.replaceWith(sel); sel.focus();
+  sel.onchange = () => retypeMem(id, sel.value);
+  sel.onblur = () => setTimeout(() => { if (document.body.contains(sel)) refresh(); }, 200);
+}
+async function retypeMem(id, type) {
+  const r = await call("/memories/" + encodeURIComponent(id), "PATCH", { type });
+  if (r.ok) { toast("Changed type to " + type); refresh(); }
+}
+async function archiveMem(id) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/archive", "POST");
+  if (r.ok) { toast("Archived to superseded history"); refresh(); }
 }
 async function touchMem(id) {
   const r = await call("/memories/" + encodeURIComponent(id) + "/touch", "POST");
@@ -1379,8 +1400,11 @@ document.addEventListener("click", (e) => {
     case "conflict": if (id && arg) resolveConflict(id, arg); break;
     case "clear-flag": if (id) clearFlag(id); break;
     case "touch": if (id) touchMem(id); break;
+    case "retype": if (id && arg) retypeMem(id, arg); break;
+    case "archive": if (id) archiveMem(id); break;
     case "evergreen": if (id) setEvergreen(id, arg === "1"); break;
     case "history": if (id) toggleHistory(id, el); break;
+    case "pick-type": if (id) pickType(id, memCard); break;
     case "pick-area": if (id) pickArea(id, memCard); break;
     case "filter-tag": filterTag(el.dataset.tag || ""); break;
     case "edit": if (id) edit(id, memCard); break;

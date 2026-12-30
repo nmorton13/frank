@@ -202,6 +202,8 @@ describe("memory types", () => {
     expect(isMemoryType("task")).toBe(false);
     const { defaultGuide } = await import("../src/guide");
     expect(defaultGuide()).not.toMatch(/`task`|\| task \|/);
+    expect(defaultGuide()).toContain("at most one rolling `project` memory per active project");
+    expect(defaultGuide()).toContain("Keep durable setup/config (`fact`) separate from fleeting operational status (`project`)");
   });
 });
 
@@ -343,10 +345,13 @@ describe("quality check", () => {
     expect(parseQuality("VERDICT: rewrite\nREASON: x")).toBeNull();
     expect(parseQuality("")).toBeNull();
   });
-  it("names the owner and the memory's type in the prompt", () => {
+  it("names the owner and the memory's type in the prompt, and guards against noisy or mis-typed project memories", () => {
     const p = qualityPrompt({ content: "Sam uses Vim.", type: "fact" }, "Sam");
     expect(p).toContain("Sam's long-term memory vault");
     expect(p).toContain("Memory (type: fact):\n\"\"\"\nSam uses Vim.");
+    expect(p).toContain("per-artifact changelog");
+    expect(p).toContain("Its type is `project`, yet it is NOT live mutable operational state");
+    expect(p).not.toContain("even when they mention commits, versions or dates");
   });
   it("catches a memory that opens with a pronoun and names nothing", () => {
     expect(namesNoOne("He prefers dark mode.")).toBe(true);

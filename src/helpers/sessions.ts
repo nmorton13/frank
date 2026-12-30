@@ -13,7 +13,7 @@ export function sessionDigestPrompt(sessionText: string): string {
   const types = MEMORY_TYPES.join("|");
   return `You extract durable personal memory candidates from a short coding/chat session dump for a personal memory vault.
 
-Keep only lasting facts, preferences, avoids, decisions (with reasons), project state, or notes that will still matter weeks from now in another app. Drop work logs, temporary progress, tool noise, secrets, and anything that needs this chat to make sense.
+Keep only lasting facts, preferences, avoids, decisions (with reasons), concise live project state not recoverable from git, or notes that will still matter weeks from now in another app. Use type "fact" for durable setup/wiring and static project background, "decision" for choices, "note" for experiments or parked ideas, and "project" ONLY for live mutable operational state (never completed projects, release notes, or artifact changelogs). Drop work logs, temporary progress, to-dos, tool noise, secrets, and anything that needs this chat to make sense.
 
 Session dump:
 """

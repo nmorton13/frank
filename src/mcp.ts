@@ -211,7 +211,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
 
   const rememberShape = z.object({
     content: z.string().min(1).max(MAX_CONTENT_LEN).describe("ONE standalone, independently updatable fact. Name the subject explicitly. Never include secrets."),
-    type: typeEnum.optional().describe("fact | preference | avoid | decision | note | project (default note). Use 'avoid' for anti-patterns, traps, and 'don't do X' rules. No to-dos: keep tasks in your own tools."),
+    type: typeEnum.optional().describe("fact | preference | avoid | decision | note | project (default note). Use 'fact' for durable setup/wiring and static project info; 'avoid' for anti-patterns and traps; 'project' ONLY for mutable live operational state that git cannot show (one rolling memory per active project, always supersede). No to-dos: use Agent Relay or your own tools."),
     source: z.string().max(200).optional().describe("Where it came from, for example 'claude chat' or 'cursor: repo frank-memory'"),
     source_date: z.string().max(40).optional().describe("ISO date when this was stated or decided, if known (not today's date by default)"),
     supersedes: z.string().optional().describe("Id of the memory this replaces. Recall first, then supersede instead of duplicating."),
@@ -222,10 +222,11 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
   if (writeMode !== "read_only") {
     server.registerTool("remember", {
       title: "Remember",
-      description: t("Save one durable memory (fact, preference, decision and its reason, correction, project state). Recall first. " +
+      description: t("Save one durable memory (fact, preference, avoid rule, decision and its reason, correction, or thin live project state). Recall first. " +
         "Save what {owner} told you or decided, not what you did: it must make sense weeks from now in another app, so name the subject and use calendar dates. " +
-        "Good: \"{Owner} chose SQLite over Postgres for the recipe app (2026-10-12) because it needs no server.\" \"{Owner} prefers short answers without bullet lists in chat.\" \"As of 2026-10-20, the recipe app's import is live but sharing is unfinished.\" " +
-        "Not stored: \"Ran the tests: all 120 pass.\" \"Committed 4f2a91c and deployed.\" \"Next step: update the README.\" \"He prefers dark mode.\" \"Yesterday we decided to use Postgres.\" " +
+        "Use `fact` for durable project setup/links/wiring and completed work; use `project` sparingly (at most one rolling memory per active project, superseding the old one) ONLY for mutable operational state git cannot show. " +
+        "Good: \"{Owner} chose SQLite over Postgres for the recipe app (2026-10-12) because it needs no server.\" \"{Owner} prefers short answers without bullet lists in chat.\" \"As of 2026-10-20, the recipe app on production lags local main and uses a temporary rollback droplet.\" " +
+        "Not stored: \"Ran the tests: all 120 pass.\" \"Committed 4f2a91c and deployed migration 0004.\" \"App gained artifact X on Oct 26.\" \"Next step: update the README.\" \"He prefers dark mode.\" \"Yesterday we decided to use Postgres.\" " +
         "Such memories come back with status 'not_stored' and the reason: fix them and call again, or skip them; pass owner_requested only when {owner} asked for that exact memory. " +
         "If it updates an existing memory, pass `supersedes`. In review mode the memory is stored as 'proposed' until {owner} approves it, so say 'proposed' rather than 'saved'; in auto mode it is active right away, and a superseding write replaces the old memory. Content (or source) that looks like a secret is rejected. Exact duplicates return the existing id, but `supersedes` is still applied: if the winning wording already exists, it replaces the old memory (after approval in review mode). Restating wording that was superseded earlier makes it current again."),
       inputSchema: rememberShape,

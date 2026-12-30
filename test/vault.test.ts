@@ -1402,6 +1402,36 @@ describe("stale project memories, conflict resolution, history chain, and exclus
     expect((await h.vault.getSettings()).stale_projects).toBe(0);
   });
 
+  it("retypes a stale project memory to fact/note and archives stale project memories to superseded history without re-embedding", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const p1 = await h.vault.remember({ content: "Album lives at https://example.com/album.", type: "project", actor: "ui" });
+    const p2 = await h.vault.remember({ content: "Old draft plan for rewrite.", type: "project", actor: "ui" });
+    const oldTs = "2024-01-01T00:00:00.000Z";
+    h.db.prepare(`UPDATE memories SET updated_at = ? WHERE id IN (?, ?)`).run(oldTs, p1.id, p2.id);
+
+    expect((await h.vault.listMemories({ stale: true })).memories.map((m) => m.id).sort()).toEqual([p1.id, p2.id].sort());
+
+    const aiBefore = h.state.aiCalls;
+    expect(await h.vault.updateMemory(p1.id as string, { type: "fact" }, "ui")).toMatchObject({ ok: true });
+    expect(h.state.aiCalls).toBe(aiBefore);
+    expect(h.vectors.has(p1.id as string)).toBe(true);
+    expect((await h.vault.listMemories({ type: "fact" })).memories.map((m) => m.id)).toContain(p1.id);
+    expect((await h.vault.listMemories({ stale: true })).memories.map((m) => m.id)).toEqual([p2.id]);
+
+    expect(await h.vault.archiveMemory(p2.id as string, "ui")).toMatchObject({ ok: true, id: p2.id, status: "superseded" });
+    expect(h.state.aiCalls).toBe(aiBefore);
+    expect(h.vectors.has(p2.id as string)).toBe(true);
+    expect((await h.vault.listMemories({ stale: true })).memories).toHaveLength(0);
+    expect((await h.vault.listMemories({ status: "active" })).memories.map((m) => m.id)).not.toContain(p2.id);
+    expect((await h.vault.listMemories({ status: "superseded" })).memories.map((m) => m.id)).toContain(p2.id);
+    expect((await h.vault.recall({ query: "Old draft plan for rewrite" })).results.map((m) => m.id)).not.toContain(p2.id);
+    // Archiving an already-superseded memory is idempotent; rejected memories cannot be archived.
+    expect(await h.vault.archiveMemory(p2.id as string, "ui")).toMatchObject({ ok: true, status: "superseded" });
+    const r = await h.vault.remember({ content: "Rejected item", type: "note", status: "proposed", actor: "ui" });
+    await h.vault.reject(r.id as string, "ui");
+    expect(await h.vault.archiveMemory(r.id as string, "ui")).toMatchObject({ ok: false });
+  });
+
   it("resolves active conflicts via keep_this, keep_other, and dismiss", async () => {
     const h = createVault({ approvalMode: "auto" });
     const a = await h.vault.remember({ content: "ISP speed is 1 Gbps.", type: "fact", actor: "ui" });

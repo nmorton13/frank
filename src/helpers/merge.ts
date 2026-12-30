@@ -88,12 +88,13 @@ ${m.content}
 """
 
 Answer "reject" if any of these is true:
-1. It is mainly a log of work just done: what was changed, committed, deployed, tested or fixed, with commit hashes, version ids, file names or test counts. The code repository and its history already record that.
-2. It is temporary progress or a to-do: "now running tests", "next step: deploy", "remember to email Y", "waiting for the build".
+1. It is mainly a log of work just done, a release-note/deploy snapshot, or a per-artifact changelog: what was changed, added, committed, deployed, tested or fixed, especially with commit hashes, version/deploy ids, migration numbers, file lists, or test counts. The code repository and its history already record that.
+2. It is temporary progress, a to-do, or a "what's next / not yet built" list: "now running tests", "next step: deploy", "next ideas not yet built: ...", "remember to email Y", "waiting for the build".
 3. It is small talk, or about this chat itself rather than about ${owner}, their life, people, systems or projects.
 4. A reader weeks from now couldn't tell what it is about: its subject is a pronoun ("He prefers…", "They decided…") or "the user", "this", "the project", "the app" with no name anywhere in it, or it uses a relative date such as "yesterday", "today", "last week" or "next Thursday" instead of a calendar date. (A recurring day such as "every Sunday" is fine.)
+5. Its type is \`project\`, yet it is NOT live mutable operational state: for example, it is a static project description, a finished/past project, durable setup/runbook config with no live delta, a parked idea, or an experiment result (tell the assistant to retry with \`fact\`, \`decision\`, or \`note\`), OR it jams durable setup config together with fast-rotting version/migration/test details in one blob (tell the assistant to split durable wiring into \`fact\` and keep \`project\` strictly to live state git cannot show).
 
-Otherwise answer "keep". Keep these even when they mention commits, versions or dates: where a project stands (what is live, what is unfinished, what was chosen), a decision and its reason, a test result that explains a decision, a setup or configuration fact, a preference or a correction. Words like "maybe" or "considering" are fine: they record that ${owner} is unsure. When unsure, keep.
+Otherwise answer "keep". Keep: durable setup or configuration facts (\`fact\`), decisions and their reasons (\`decision\`), preferences, \`avoid\` rules, corrections, test/experiment takeaways that inform future work (\`note\` or \`decision\`), and concise live operational project state that git or repo files cannot show (\`project\`, e.g. prod lags local main, temporary rollback window, external blocker). Words like "maybe" or "considering" are fine: they record that ${owner} is unsure. When unsure, keep.
 
 Answer in exactly this form, with nothing before it:
 VERDICT: keep or reject

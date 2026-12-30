@@ -717,6 +717,20 @@ export class MemoryVault extends DurableObject<Env> {
     return { ok: true, id, evergreen: !!evergreen };
   }
 
+  /** Archive an active/proposed memory to superseded history without hard-deleting it or re-embedding. */
+  async archiveMemory(id: string, actor = "ui") {
+    const m = this.get(id);
+    if (!m) return { ok: false, error: "not found" };
+    if (m.status === "rejected") return { ok: false, error: "cannot archive a rejected memory" };
+    if (m.status === "superseded") return { ok: true, id, status: "superseded" };
+    const t = now();
+    this.sql.exec(`UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?`, t, id);
+    markAreaDirty(this.sql, m.area);
+    this.audit("archive", id, actor, { from_status: m.status, type: m.type });
+    await this.indexNow([id]);
+    return { ok: true, id, status: "superseded", updated_at: t };
+  }
+
   /**
    * Record outcome feedback on a memory:
    * - helpful: increments helpful_count; also refreshes updated_at on active project memories so useful state stays fresh.
@@ -905,7 +919,10 @@ export class MemoryVault extends DurableObject<Env> {
         `UPDATE memories SET content = ?, type = ?, source_date = ?, event_start = ?, event_end = ?, updated_at = ? WHERE id = ?`,
         content, type, nextSourceDate, nextBounds.event_start, nextBounds.event_end, t, id,
       );
-      if (typeChanged) markAreaDirty(this.sql, m.area);
+      if (typeChanged) {
+        markAreaDirty(this.sql, m.area);
+        await this.indexNow([id]);
+      }
       this.audit("update", id, actor, { type, ...(patch.source_date !== undefined ? { source_date: nextSourceDate } : {}) });
       return { ok: true };
     }
