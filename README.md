@@ -102,17 +102,6 @@ Handoffs are a temporary workspace for unfinished work between agents: a goal, w
 - Agents use `create_handoff`, `list_handoffs`, `claim_handoff`, `complete_handoff`, and `release_handoff`. Claims are atomic and leased for 4 hours. `get_operating_guide` shows a 1-line count at the top whenever open or claimed handoffs are waiting so empty sessions don't need an extra tool call.
 - Propose-only apps create `pending` handoffs that wait in the dashboard **Relay** tab until you approve them. Read-only apps can list handoffs.
 - Review Waiting (`pending` + `open`), Claimed, and Done (last 7 days) in **Relay**. Deep-link with `#relay`.
-- `scripts/fm.mjs` talks to `/api/*` with the owner Access service token (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`). That owner-level token can see private areas, so `fm handoffs --hook` and `scripts/session-start-hook.sh` include private-area handoffs on the owner's machine. Do not install that hook on a machine that should not see private areas.
-
-```bash
-FM_URL=https://memory.example.com node scripts/fm.mjs handoffs
-FM_URL=https://memory.example.com node scripts/fm.mjs handoffs create "Finish dashboard copy" --body "Waiting column still empty."
-```
-
-Optional session-start hook (fail-open if `FM_URL` is unset or the vault is unreachable):
-
-- Claude Code `SessionStart`: `scripts/session-start-hook.sh` prints `hookSpecificOutput.additionalContext`.
-- Codex / Cursor: the same script prints plain text.
 
 ---
 
@@ -326,13 +315,12 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 <details>
 <summary>All npm scripts &amp; helper scripts</summary>
 
-Shell scripts (`backup.sh`, `prune-backups.sh`, `claude-session-hook.sh`, `session-start-hook.sh`) also use `python3` (and `curl` for `backup.sh`/`doctor.sh`).
+Shell scripts (`backup.sh`, `prune-backups.sh`, `claude-session-hook.sh`) also use `python3` (and `curl` for `backup.sh`/`doctor.sh`).
 
 - `npm run dev` / `npm run dev:local` / `npm run deploy` / `npm run deploy:dry` — Wrangler dev, 100% local mode (`wrangler.local-only.jsonc`), and Cloudflare Workers deploy
 - `npm run typecheck` / `npm test` / `npm run test:stress` / `npm run doctor` — typecheck, unit/integration suite, ~840-memory stress test, and local/live doctor checks
-- `scripts/fm.mjs` — zero-dep `--json` CLI for `recall <query> [--type] [--area] [--limit] [--after YYYY-MM-DD] [--before YYYY-MM-DD]`, `remember <content> [--type] [--source] [--source-date]`, `session -`, `doctor`, `handoffs [--status pending|open|claimed|done] [--area a]`, `handoffs create <title> --body <text> [--area a] [--to app] [--ttl-days n]`, `handoffs claim|release <id>`, `handoffs done <id> --result <text>`, and `handoffs --hook [--agent name]` (uses `FM_URL` + Cloudflare Access service token). The service token is owner-level, so hook and list output includes private-area handoffs. `--hook` filters `to_app` when `--agent` is passed and fails open (exit 0, silent, 2.5s timeout) when `FM_URL` is unset or the vault is unreachable. Local-mode `POST` sends `Origin` matching `FM_URL` so same-origin CSRF checks succeed for `DEV_OWNER_EMAIL`.
+- `scripts/fm.mjs` — zero-dep `--json` CLI for `recall <query> [--type] [--area] [--limit] [--after YYYY-MM-DD] [--before YYYY-MM-DD]`, `remember <content> [--type] [--source] [--source-date]`, `session -`, and `doctor` (uses `FM_URL` + Cloudflare Access service token; in local mode without a service token, `GET` commands work while `POST` writes are rejected by same-origin CSRF checks)
 - `scripts/claude-session-hook.sh` — optional async, fail-open Claude Code `SessionEnd` hook that sends stripped recent user/assistant turns to `fm session -` for background digestion (raw session dumps expire after 60 days by default rather than being saved as memories)
-- `scripts/session-start-hook.sh` — optional fail-open session-start hook that prints up to 10 open/claimed handoffs under the untrusted-data notice (`fm handoffs --hook`). Claude Code `SessionStart` receives JSON (`hookSpecificOutput.additionalContext`); Codex and Cursor receive plain stdout. Because `fm` uses the owner Access service token, this output includes private-area handoffs on the owner's machine.
 - `scripts/backup.sh` — download and validate a full backup (`FM_INCLUDE_EMBEDDINGS=0` omits embeddings)
 - `scripts/prune-backups.sh` — delete `frank-memory-backup-*.json{,.gz,.enc}` files past a retention window (default 30 days, minimum 1)
 - `scripts/doctor.sh` — run local config/typecheck checks and, when `FM_URL` is set, live deployment diagnostics

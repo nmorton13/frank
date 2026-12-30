@@ -28,7 +28,6 @@ declare module "node:sqlite" {
 }
 declare module "node:child_process" {
   export interface SpawnedProcess {
-    stdin: { end(data?: string): void };
     stdout: { on(event: "data", listener: (data: string) => void): void };
     stderr: { on(event: "data", listener: (data: string) => void): void };
     on(event: "close", listener: (code: number | null) => void): void;
@@ -39,11 +38,7 @@ declare module "node:child_process" {
 declare module "node:http" {
   export interface IncomingMessage {
     url?: string;
-    method?: string;
     headers: Record<string, string | string[] | undefined>;
-    on(event: "data", listener: (chunk: string) => void): void;
-    on(event: "end", listener: () => void): void;
-    destroy(): void;
   }
   export interface ServerResponse {
     writeHead(status: number, headers?: Record<string, string>): void;
