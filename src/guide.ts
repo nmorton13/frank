@@ -50,6 +50,7 @@ Save, at natural checkpoints:
 - Choose the right **type**: fact | preference | avoid | decision | note | project.
 - **Use real dates.** Rewrite relative dates ("next week", "yesterday", "Thursday") as dates ("the week of 2026-10-19"), so the memory still makes sense later.
 - Set \`source\` (for example "claude-desktop chat", "cursor: repo X") and \`source_date\` (when the fact was stated or decided, if known).
+- **Always pass \`area="<name>"\` for private areas.** Shared areas are labeled automatically, but private areas listed at the bottom of this guide (marked \`private\`) never auto-label; omitting \`area\` risks leaving sensitive content in \`general\` (or triggering quarantine).
 - **Recall before writing.** If an existing memory covers it, **supersede** it (pass \`supersedes\` = old id) instead of adding a near-duplicate. Superseded items are kept as history and are not deleted.
 - Mark inferences as such ("Inferred: …"). Only {owner} confirms their own decisions and preferences.
 

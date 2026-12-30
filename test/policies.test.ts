@@ -399,6 +399,43 @@ describe("private areas and per-app OAuth grant policies", () => {
     expect((await w.h.vault.getMemory(r1.id))?.area).toBeNull();
     expect((await w.h.vault.getMemory(bulkId))?.area).toBeNull();
 
+    // Fail-closed private-area quarantine: if an untagged memory in general is classified and confirmed
+    // as an existing private area (e.g. an agent forgot area="health"), move it to that private area as
+    // `proposed` for Inbox review instead of leaving sensitive content active in `general`.
+    const origChat = w.h.state.chat;
+    const origConfirm = w.h.state.confirm;
+    w.h.state.chat = (prompt) => {
+      if (prompt.startsWith("These memories")) return "Work on this area";
+      if (prompt.includes("NSAIDs") || prompt.includes("healthcare clinic")) return '["health"]';
+      return "[]";
+    };
+    w.h.state.confirm = (prompt) => (prompt.includes("NSAIDs") ? "yes" : "no");
+    const leaked = await callTool(w, allowed.access, "remember", {
+      content: "Sam avoids NSAIDs because of a gut condition and daily aspirin",
+      type: "avoid",
+      owner_requested: true,
+    });
+    const benign = await callTool(w, allowed.access, "remember", {
+      content: "Sam worked at a healthcare clinic IT department",
+      type: "fact",
+      owner_requested: true,
+    });
+    expect(leaked.ok).toBe(true);
+    expect(benign.ok).toBe(true);
+    await w.h.vault.alarm();
+    expect(await w.h.vault.getMemory(leaked.id)).toMatchObject({ area: "health", status: "proposed", area_source: "model" });
+    expect(await w.h.vault.getMemory(benign.id)).toMatchObject({ area: null, status: "active" });
+    // Restricted / new apps cannot see the quarantined memory at all
+    const leakedRecall = await callTool(w, restricted.access, "recall", { query: "NSAIDs pain relief" });
+    expect(JSON.stringify(leakedRecall)).not.toContain("NSAIDs");
+    // If owner explicitly moves a quarantined memory back to general, background labeling respects it
+    await w.api(`/memories/${encodeURIComponent(leaked.id)}/area`, "POST", { area: null });
+    await w.api(`/memories/${encodeURIComponent(leaked.id)}/approve`, "POST");
+    await w.h.vault.alarm();
+    expect(await w.h.vault.getMemory(leaked.id)).toMatchObject({ area: null, status: "active", area_source: "owner" });
+    w.h.state.chat = origChat;
+    w.h.state.confirm = origConfirm;
+
     // App with "general" also denied cannot write an unlabeled memory that would fall back to general
     await w.api(`/oauth/grants/${encodeURIComponent(restricted.grantId)}/policy`, "PUT", {
       denied_areas: ["general"],

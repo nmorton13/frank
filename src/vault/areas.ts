@@ -8,7 +8,7 @@ import {
 } from "../helpers";
 import { runChat } from "./ai";
 import { embedTexts } from "./index-sync";
-import { deleteJob, enqueueHashJob, failJob, hasJob } from "./jobs";
+import { deleteJob, enqueueHashJob, enqueueIndexJobs, failJob, hasJob } from "./jobs";
 import { privateAreaNames, removeAreaFromPolicies, renameAreaInPolicies } from "./policies";
 import { removeAreaFromHandoffs, renameAreaInHandoffs } from "./relay";
 import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, audit, getMemory, getSetting, now, setSetting } from "./types";
@@ -220,7 +220,9 @@ export async function labelAreasInBackground(deps: AreaDeps): Promise<boolean> {
   ).toArray();
   if (!jobs.length) return false;
   const privateSet = new Set(sql.exec(`SELECT name FROM areas WHERE private = 1`).toArray().map((r) => r.name as string));
-  const areas = areaDefs(sql).filter((a) => !privateSet.has(a.name));
+  const allAreas = areaDefs(sql);
+  const privateAreas = allAreas.filter((a) => privateSet.has(a.name));
+  const areas = allAreas.filter((a) => !privateSet.has(a.name));
   const vecs = areaVectors(sql).filter((v) => !privateSet.has(v.name));
   const blocked = [...blockedAreas(sql), ...privateSet];
   const run = `background-${now()}`;
@@ -236,23 +238,45 @@ export async function labelAreasInBackground(deps: AreaDeps): Promise<boolean> {
     try {
       const names = await askAreaModel(deps, m as { content: string; type: string }, areas);
       let pick: { area: string | null; hint: string | null; source: string } = { area: null, hint: null, source: "model" };
+      let privateQuarantine: string | null = null;
       const suggested = names.length === 1 ? normalizeArea(names[0]) : null;
-      const name = suggested && !blocked.includes(suggested) ? suggested : null;
-      if (name) {
-        const direct = resolveArea(name, areas);
-        const learned = direct ? null : await learnAlias(deps, name, areas, vecs);
-        const known = direct ?? learned?.area ?? null;
-        if (learned?.added) changed = true;
-        if (known) {
-          if (await confirmArea(deps, m as { content: string; type: string }, known)) pick = { area: known, hint: null, source: "model" };
-        } else if (m.type !== "preference") pick = { area: null, hint: name, source: "model" };
+      const privMatch = suggested && privateAreas.length
+        ? (resolveArea(suggested, privateAreas) ?? aliasOf(suggested, privateAreas))
+        : null;
+      if (privMatch) {
+        // Fail closed: if an untagged memory in general is classified into an existing private area,
+        // confirm it and quarantine into that private area as `proposed` for Inbox review instead of
+        // silently leaving sensitive content exposed in `general`.
+        if (await confirmArea(deps, m as { content: string; type: string }, privMatch)) {
+          privateQuarantine = privMatch;
+        }
+      } else {
+        const name = suggested && !blocked.includes(suggested) ? suggested : null;
+        if (name) {
+          const direct = resolveArea(name, areas);
+          const learned = direct ? null : await learnAlias(deps, name, areas, vecs);
+          const known = direct ?? learned?.area ?? null;
+          if (learned?.added) changed = true;
+          if (known) {
+            if (await confirmArea(deps, m as { content: string; type: string }, known)) pick = { area: known, hint: null, source: "model" };
+          } else if (m.type !== "preference") pick = { area: null, hint: name, source: "model" };
+        }
       }
-      const cur = sql.exec(`SELECT content_hash, area, area_source FROM memories WHERE id = ?`, id).toArray()[0];
+      const cur = sql.exec(`SELECT content_hash, status, area, area_source FROM memories WHERE id = ?`, id).toArray()[0];
       if (cur && cur.content_hash === hash && !cur.area && cur.area_source !== "agent" && cur.area_source !== "owner") {
-        writeArea(sql, id, pick.area, pick.source, pick.hint, null, true, areas);
-        if (pick.area) {
-          touchedAreas.add(pick.area);
-          audit(sql, "area", id, "system", { from: null, to: pick.area, by: pick.source, run });
+        if (privateQuarantine) {
+          writeArea(sql, id, privateQuarantine, "model", null, null, false, allAreas);
+          if (cur.status === "active") {
+            sql.exec(`UPDATE memories SET status = 'proposed', updated_at = ? WHERE id = ?`, now(), id);
+            enqueueIndexJobs(sql, [id]);
+          }
+          audit(sql, "area_private_quarantine", id, "system", { from: null, to: privateQuarantine, previous_status: cur.status, run });
+        } else {
+          writeArea(sql, id, pick.area, pick.source, pick.hint, null, true, areas);
+          if (pick.area) {
+            touchedAreas.add(pick.area);
+            audit(sql, "area", id, "system", { from: null, to: pick.area, by: pick.source, run });
+          }
         }
       }
       deleteJob(sql, "area", id, { contentHash: hash });

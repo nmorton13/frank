@@ -215,7 +215,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     source: z.string().max(200).optional().describe("Where it came from, for example 'claude chat' or 'cursor: repo frank-memory'"),
     source_date: z.string().max(40).optional().describe("ISO date when this was stated or decided, if known (not today's date by default)"),
     supersedes: z.string().optional().describe("Id of the memory this replaces. Recall first, then supersede instead of duplicating."),
-    area: z.string().max(60).optional().describe("Optional: the project or area this memory belongs to. Usually leave it out; the vault labels memories itself."),
+    area: z.string().max(60).optional().describe("Optional: the project or area this memory belongs to. Leave it out for normal shared areas (the vault auto-labels those), EXCEPT for private areas listed in get_operating_guide—you MUST pass area='<private-area>' explicitly because private areas never auto-label."),
     owner_requested: z.boolean().optional().describe(t("True only when {owner} explicitly asked you to save this memory as written. It skips the check that turns away work logs and wording that needs this chat to make sense.")),
   });
 
