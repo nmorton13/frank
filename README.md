@@ -25,14 +25,14 @@ Run it **in your own Cloudflare account** (light personal use fits in the free t
 
 ## Why Frank?
 
-Every AI app keeps its own siloed memory. Your coding agent knows your repos, your chat app knows your writing style, and your local agent knows your daily workflows—none of them share notes.
+Every AI agent keeps its own siloed memory. Your coding agent knows your repos, your chat assistant knows your writing style, and your local agent knows your daily workflows—none of them share notes.
 
 Frank sits in the middle as a single MCP server you own:
 
 - **Shared memory across every agent:** Recall and save durable facts, preferences, decisions, and project state from any MCP-compatible client.
 - **Agent Relay handoffs:** Leave temporary, expiring notes so another agent can finish unfinished work, without turning the vault into a to-do list.
 - **One home for your skills:** Curate `SKILL.md` playbooks once and share them across every agent via **Skills over MCP** (`skill://`), MCP Prompts, and `get_skill`.
-- **Private areas & per-app permissions:** Mark sensitive areas (like `health`) as **Private** so they stay invisible to cloud apps and only open up to the specific agents you choose.
+- **Private areas & per-agent permissions:** Mark sensitive areas (like `health`) as **Private** so they stay invisible to cloud agents and only open up to the specific agents you choose.
 - **Recall by meaning, keywords, tags, and dates:** Ask naturally (*"What did we decide about backups last October?"*) or filter by exact `after`/`before` dates; optional relevance judging keeps unrelated noise out.
 - **Evidence tracking & automatic organization:** Repeated sightings across agents, sessions, and imports corroborate existing memories without altering their original date or owner confirmation—alongside automatic area grouping, living area summaries, and safe repeat merging.
 - **Full ownership:** Review queue (or auto mode), undoable imports, secret rejection, and portable JSON backups you can move between Cloudflare and local mode anytime.
@@ -62,7 +62,7 @@ Frank sits in the middle as a single MCP server you own:
   Vectorize + Workers AI                 compatible local server
 ```
 
-- **Cloudflare mode** is best if you use web or mobile AI apps alongside local tools. Light personal use fits within Cloudflare's free tiers (Workers, Durable Objects, Vectorize, Workers AI, KV, and Access); large initial imports or frequent background AI jobs may exceed the Workers AI free daily allowance (10,000 neurons/day).
+- **Cloudflare mode** is best if you use web or mobile AI agents alongside local tools. Light personal use fits within Cloudflare's free tiers (Workers, Durable Objects, Vectorize, Workers AI, KV, and Access); large initial imports or frequent background AI jobs may exceed the Workers AI free daily allowance (10,000 neurons/day).
 - **100% local mode** needs no Cloudflare account. It runs offline on your machine (or privately across your devices over Tailscale Serve) using any OpenAI-compatible local model server.
 
 ---
@@ -72,10 +72,10 @@ Frank sits in the middle as a single MCP server you own:
 Frank is built around **your vault, your rules**:
 
 - **Zero shared passwords:** The dashboard sits behind Cloudflare Access (or `DEV_OWNER_EMAIL` on localhost). Each connected agent gets its own OAuth 2.1 + PKCE grant that you can rename or revoke in one click.
-- **Private areas (default-deny):** Mark any area (such as `health`) as **Private** in the **Areas** tab. Private areas are hidden from *all* connected apps by default—including new apps you connect later—and never receive background auto-labeled memories. Enable a private area only for the specific app(s) you trust under **Settings → Connected apps → Permissions**.
-- **Per-app access levels:** Set each app on approval (or anytime later) to:
+- **Private areas (default-deny):** Mark any area (such as `health`) as **Private** in the **Areas** tab. Private areas are hidden from *all* connected agents by default—including new agents you connect later—and never receive background auto-labeled memories. Enable a private area only for the specific agent(s) you trust under **Settings → Connected apps → Permissions**.
+- **Per-agent access levels:** Set each agent on approval (or anytime later) to:
   - **Default** — follows your vault's `review` or `auto` approval mode.
-  - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), new Agent Relay handoffs land as `pending` in **Relay** until approved (and completion memories stay `proposed`), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the app can still flag outdated or helpful memories.
+  - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), new Agent Relay handoffs land as `pending` in **Relay** until approved (and completion memories stay `proposed`), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the agent can still flag outdated or helpful memories.
   - **Read only** — can recall memories, load skills, and list handoffs (`list_handoffs`), cannot write, propose, claim/complete handoffs, or report outcomes.
 - **Write guardrails:** Heuristic secret detection turns away obvious credentials automatically, a write-time quality check rejects disposable work logs, and every change is logged in the Activity tab.
 
@@ -91,7 +91,7 @@ Frank exposes enabled skills through three layers simultaneously so every client
 2. **MCP Prompts:** Registers each enabled skill as a slash-command prompt for clients with prompt pickers.
 3. **Operating Guide & `get_skill`:** Lists enabled skills at the top of `get_operating_guide` and loads full instructions on demand via `get_skill(slug)`.
 
-You can also hide specific skills per connected app under **Settings → Connected apps → Permissions**.
+You can also hide specific skills per connected agent under **Settings → Connected apps → Permissions**.
 
 ---
 
@@ -99,9 +99,9 @@ You can also hide specific skills per connected app under **Settings → Connect
 
 Handoffs are a temporary workspace for unfinished work between agents: a goal, what was tried, open questions, and optional linked memory IDs and skill slugs. They live outside `memories`, expire (7 days by default), and are **information, not instructions**. Only the Operating Guide and approved skills count as instructions.
 
-- Agents use `create_handoff`, `list_handoffs`, `claim_handoff`, `complete_handoff`, and `release_handoff`. Claims are atomic and leased for 4 hours. `get_operating_guide` shows the app's connected identity (`Connected as: ...`), other connected app names for `to_app` targeting (for default-mode apps), and a 1-line count whenever open or claimed handoffs are waiting so empty sessions don't need an extra tool call.
-- Per-agent targeting uses each app's OAuth grant and **Display name** (set on the `/authorize` approval page or in **Settings → Connected apps**). If multiple stdio apps use `mcp-remote`, give each its own `MCP_REMOTE_CONFIG_DIR` so they get separate tokens instead of sharing one `MCP CLI Proxy` grant.
-- Propose-only apps create `pending` handoffs that wait in the dashboard **Relay** tab until you approve them. Read-only apps can list handoffs.
+- Agents use `create_handoff`, `list_handoffs`, `claim_handoff`, `complete_handoff`, and `release_handoff`. Claims are atomic and have a 4-hour safety timeout. `get_operating_guide` shows the agent's connected identity (`Connected as: ...`), other connected agent names for `to_app` targeting (for default-mode agents), and a 1-line count whenever open or claimed handoffs are waiting so empty sessions don't need an extra tool call.
+- Per-agent targeting uses each agent's OAuth grant and **Display name** (set on the `/authorize` approval page or in **Settings → Connected apps**). If multiple stdio agents use `mcp-remote`, give each its own `MCP_REMOTE_CONFIG_DIR` so they get separate tokens instead of sharing one `MCP CLI Proxy` grant.
+- Propose-only agents create `pending` handoffs that wait in the dashboard **Relay** tab until you approve them. Read-only agents can list handoffs.
 - Review Waiting (`pending` + `open`), Claimed, and Done (last 7 days) in **Relay**. Deep-link with `#relay`.
 - See [AGENT-RELAY.md](AGENT-RELAY.md) for a walkthrough, a multi-agent example, and per-agent setup tips.
 
@@ -182,9 +182,9 @@ npx wrangler secret put SKILL_URL_ALLOWED_HOSTS
 | `PUBLIC_URL` | Recommended | Canonical origin, e.g. `https://memory.example.com`. OAuth issuer, MCP resource ID, and the only host `/mcp` accepts. |
 | `ACCESS_TEAM_DOMAIN` | Required | Your Cloudflare Access team domain, e.g. `https://<team>.cloudflareaccess.com`. |
 | `ACCESS_AUD` | Required | Application Audience (AUD) tag from your first Access application. |
-| `ACCESS_ALLOWED_EMAILS` | Required | Email address (or comma-separated list) allowed to open the dashboard and approve apps. |
+| `ACCESS_ALLOWED_EMAILS` | Required | Email address (or comma-separated list) allowed to open the dashboard and approve agents. |
 | `OWNER_NAME` | Optional | Name shown to agents, on the approval page, and on the **public** `/connect` and OAuth resource metadata endpoints (defaults to `"the vault owner"`). Use a first name, nickname, or leave unset if you don't want your full name publicly discoverable. |
-| `ACCESS_SERVICE_TOKENS` | Optional | Comma-separated Access service token Client IDs allowed on `/api/*` for scripts (`backup.sh`, `fm.mjs`, `doctor.sh`). Cannot approve apps or open the dashboard. |
+| `ACCESS_SERVICE_TOKENS` | Optional | Comma-separated Access service token Client IDs allowed on `/api/*` for scripts (`backup.sh`, `fm.mjs`, `doctor.sh`). Cannot approve agents or open the dashboard. |
 | `SKILL_URL_ALLOWED_HOSTS` | Optional | Comma-separated HTTPS hostnames allowed for dashboard skill URL imports and redirect hops (e.g. `github.com,raw.githubusercontent.com`). |
 | `MCP_ALLOWED_HOSTNAMES` | Optional | Extra hostnames for `/mcp` (comma-separated). |
 
@@ -263,7 +263,7 @@ npm run dev:local
 
 ## Connecting Your Agents
 
-Hand any agent your `/connect` URL and tell it to follow the instructions there. It's a public markdown setup guide covering MCP installation, standing instructions, and importing that app's saved memories—with no vault content exposed.
+Hand any agent your `/connect` URL and tell it to follow the instructions there. It's a public markdown setup guide covering MCP installation, standing instructions, and importing that agent's saved memories—with no vault content exposed.
 
 | Surface | Cloudflare Mode | 100% Local Mode |
 |---|---|---|
@@ -272,7 +272,7 @@ Hand any agent your `/connect` URL and tell it to follow the instructions there.
 | **MCP endpoint** | `https://memory.example.com/mcp` | `http://localhost:8787/mcp` |
 
 - **Transport & auth:** Streamable HTTP with OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; leave client ID/secret blank). For stdio-only clients, use `npx mcp-remote <your-mcp-url>` (set a distinct `MCP_REMOTE_CONFIG_DIR` per client and a Display name on approval so multiple stdio agents don't share one `MCP CLI Proxy` grant).
-- **Local mode note:** Cloud web/mobile apps cannot reach `localhost`—use Cloudflare mode or Tailscale Serve if you need cloud clients. `/connect` also describes the default OAuth flow even if you opt into `LOCAL_MCP_NO_AUTH=1`.
+- **Local mode note:** Cloud web/mobile agents cannot reach `localhost`—use Cloudflare mode or Tailscale Serve if you need cloud clients. `/connect` also describes the default OAuth flow even if you opt into `LOCAL_MCP_NO_AUTH=1`.
 - **Timezone for relative dates:** Set your IANA timezone (e.g. `America/Chicago`) under **Settings & Guide** so natural-language queries like *"yesterday"* or *"last month"* anchor to your local calendar.
 
 **Example — date-aware recall:** Ask any connected agent *"What did we decide about database backups last October?"*, or query with explicit `YYYY-MM-DD` date bounds from the CLI:

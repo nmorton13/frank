@@ -9,21 +9,21 @@ Handoffs live outside `memories`, expire automatically (7 days by default), and 
 ## How it works
 
 1. **Each agent wears its own name tag.**
-   Every app you connect via OAuth gets its own revocable login and a **Display name** you control on the approval screen or in **Settings → Connected apps** (for example `ChatGPT`, `Claude Code`, `Cursor`, `Codex`).
+   Every agent you connect via OAuth gets its own revocable login and a **Display name** you control on the approval screen or in **Settings → Connected apps** (for example `ChatGPT`, `Claude Code`, `Cursor`, `Codex`).
 2. **Agents see who they are and what's waiting.**
    At the start of a session, `get_operating_guide` tells the agent:
    - Its own name (`Connected as: Claude Code`)
-   - Other connected app names it can target with `to_app` (shown only to `default`-mode apps, never to `propose-only` or `read-only` apps)
+   - Other connected agent names it can target with `to_app` (shown only to `default`-mode agents, never to `propose-only` or `read-only` agents)
    - A 1-line count whenever open or claimed handoffs are waiting (`Agent Relay handoffs waiting: 1 open`)—so quiet sessions need zero extra tool calls
 3. **Targeting is checked and isolated.**
    - Leave `to_app` blank if any agent can pick the handoff up.
-   - Set `to_app: "Cursor"` if only Cursor should see and claim it. If a `default`-mode agent targets a name that doesn't match any currently connected app, Frank still creates the handoff and immediately returns a note listing the real connected app names so typos don't silently disappear.
+   - Set `to_app: "Cursor"` if only Cursor should see and claim it. If a `default`-mode agent targets a name that doesn't match any currently connected agent, Frank still creates the handoff and immediately returns a note listing the real connected agent names so typos don't silently disappear.
 4. **Claiming locks the work with a safety net.**
-   - Calling `claim_handoff` atomically locks the handoff so two agents can't duplicate the same work, and returns a secret `claim_token` required to finish or release it.
-   - Every claim has a **4-hour lease**. If an agent crashes or never finishes, the handoff automatically reopens so another agent can take over.
+   - Calling `claim_handoff` atomically locks the handoff while that agent is working so two agents can't duplicate the same work, and returns a secret `claim_token` required to finish or release it.
+   - Every claim has a **4-hour safety timeout**. If an agent crashes or abandons a claimed handoff, it automatically reopens so another agent can take over.
 5. **Trust boundaries stay intact.**
-   - Handoffs from `propose-only` apps land as `pending` in the dashboard **Relay** tab until you click **Approve**—so a less-trusted cloud app can't drop work directly into a local coding agent's queue.
-   - Private-area isolation applies in SQL: an app without access to a private area never sees handoffs in that area, and any linked `memory_ids` or `result_memory_ids` from hidden areas are stripped automatically.
+   - Handoffs from `propose-only` agents land as `pending` in the dashboard **Relay** tab until you click **Approve**—so a less-trusted cloud agent can't drop work directly into a local coding agent's queue.
+   - Private-area isolation applies in SQL: an agent without access to a private area never sees handoffs in that area, and any linked `memory_ids` or `result_memory_ids` from hidden areas are stripped automatically.
 
 ---
 
@@ -98,8 +98,8 @@ The completed handoff stays visible under **Relay → Done** for 7 days and is t
 
 | Tool | Who can call it | What it does |
 | --- | --- | --- |
-| `list_handoffs` | All apps (`default`, `propose-only`, `read-only`) | Lists open handoffs visible to you plus claims you hold (or filter by `open`, `claimed`, `done`, `mine`, and `area`). |
-| `create_handoff` | `default`, `propose-only` | Creates a handoff (`ttl_days`: 1–30, default 7; optional `area`, `to_app`, `memory_ids`, `skill_slugs`). Lands `pending` for `propose-only` apps. |
+| `list_handoffs` | All agents (`default`, `propose-only`, `read-only`) | Lists open handoffs visible to you plus claims you hold (or filter by `open`, `claimed`, `done`, `mine`, and `area`). |
+| `create_handoff` | `default`, `propose-only` | Creates a handoff (`ttl_days`: 1–30, default 7; optional `area`, `to_app`, `memory_ids`, `skill_slugs`). Lands `pending` for `propose-only` agents. |
 | `claim_handoff` | `default`, `propose-only` | Atomically claims an `open` handoff for 4 hours and returns a secret `claim_token`. |
 | `release_handoff` | `default`, `propose-only` | Returns a claimed handoff to `open` using its `claim_token`. |
 | `complete_handoff` | `default`, `propose-only` | Marks a claimed handoff `done` with a short `result` and up to 5 optional durable `memories`. |
