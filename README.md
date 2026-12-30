@@ -2,11 +2,11 @@
 
 **Shared memory and skills for all your AI agents.**
 
-Connect any AI agent over MCP so they all share the same memories, context, and reusable skills.
+Connect any AI agent over MCP so they all share the same memories, context, reusable skills, and temporary handoffs.
 
 Run it **in your own Cloudflare account** (light personal use fits in the free tier) or **100% locally** on your machine with any OpenAI-compatible local model server.
 
-[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Architecture](ARCHITECTURE.md)
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Privacy & Permissions](#privacy--permissions) · [Skills](#skills) · [Agent Relay](#agent-relay) · [Architecture](ARCHITECTURE.md)
 
 ---
 
@@ -75,8 +75,8 @@ Frank is built around **your vault, your rules**:
 - **Private areas (default-deny):** Mark any area (such as `health`) as **Private** in the **Areas** tab. Private areas are hidden from *all* connected apps by default—including new apps you connect later—and never receive background auto-labeled memories. Enable a private area only for the specific app(s) you trust under **Settings → Connected apps → Permissions**.
 - **Per-app access levels:** Set each app on approval (or anytime later) to:
   - **Default** — follows your vault's `review` or `auto` approval mode.
-  - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the app can still flag outdated or helpful memories.
-  - **Read only** — can recall memories and load skills, cannot write, propose, or report outcomes.
+  - **Propose only** — new `remember` writes land in your **Inbox** for review (even in `auto` mode), new Agent Relay handoffs land as `pending` in **Relay** until approved (and completion memories stay `proposed`), passive corroboration is disabled, and destructive/bulk tools (`forget`, `bulk_remember`, area edits) are hidden. `report_outcome` remains available so the app can still flag outdated or helpful memories.
+  - **Read only** — can recall memories, load skills, and list handoffs (`list_handoffs`), cannot write, propose, claim/complete handoffs, or report outcomes.
 - **Write guardrails:** Heuristic secret detection turns away obvious credentials automatically, a write-time quality check rejects disposable work logs, and every change is logged in the Activity tab.
 
 ---
@@ -276,7 +276,8 @@ Hand any agent your `/connect` URL and tell it to follow the instructions there.
 **Example — date-aware recall:** Ask any connected agent *"What did we decide about database backups last October?"*, or query with explicit `YYYY-MM-DD` date bounds from the CLI:
 
 ```bash
-node scripts/fm.mjs recall "database backups" \
+FM_URL=https://memory.example.com \
+  node scripts/fm.mjs recall "database backups" \
   --after 2026-10-01 \
   --before 2026-10-31 \
   --json
@@ -309,7 +310,7 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 
 ## Backups & Scripts
 
-- **One-click backup & restore:** Download a complete JSON backup (`GET /api/backup`, or `?embeddings=0` for a smaller file) from the **Import & Backup** tab. Modern backups include memories, history, event dates, corroboration evidence, areas, skills, retained session dumps, and settings (treat backup files as sensitive; OAuth grants and per-instance grant policies are not exported and must be reconnected/reconfigured on a new instance). Restoring (`POST /api/restore`) refuses to overwrite a non-empty vault unless you pass `?replace=1`—always download a backup of an occupied vault first. Cross-mode restores between Cloudflare and local mode automatically re-embed if your embedding model changed.
+- **One-click backup & restore:** Download a complete JSON backup (`GET /api/backup`, or `?embeddings=0` for a smaller file) from the **Import & Backup** tab. Modern backups include memories, history, event dates, corroboration evidence, areas, skills, retained session dumps, and settings (treat backup files as sensitive; OAuth grants, per-instance grant policies, and temporary Agent Relay handoffs are not exported, and existing handoffs are cleared on restore). Restoring (`POST /api/restore`) refuses to overwrite a non-empty vault unless you pass `?replace=1`—always download a backup of an occupied vault first. Cross-mode restores between Cloudflare and local mode automatically re-embed if your embedding model changed.
 - **Automated off-Cloudflare backups:** Pair `scripts/backup.sh` (using an Access service token) with `scripts/prune-backups.sh ~/backups 30` in `cron` or `launchd`.
 
 <details>

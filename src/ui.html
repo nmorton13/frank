@@ -262,7 +262,8 @@
           <input id="hnd_title" maxlength="200" placeholder="Title">
           <textarea id="hnd_body" rows="4" maxlength="4000" placeholder="Goal, what was tried, and open questions"></textarea>
           <div class="row">
-            <input id="hnd_area" maxlength="60" placeholder="area (optional)" style="width:12rem">
+            <input id="hnd_area" list="hnd_area_list" maxlength="60" placeholder="area (optional)" style="width:12rem">
+            <datalist id="hnd_area_list"></datalist>
             <input id="hnd_to" maxlength="80" placeholder="to app (optional)" style="width:12rem">
             <input id="hnd_ttl" type="number" min="1" max="30" value="7" title="TTL in days" style="width:5.5rem">
             <span class="meta">days</span>
@@ -808,6 +809,8 @@ async function loadAreas() {
     allAreas.forEach((a) => na.add(new Option(a.private ? a.name + " (private)" : a.name, a.name)));
     na.value = areaNames.includes(curNew) || curNew === "general" ? curNew : "";
   }
+  const ha = $("hnd_area_list");
+  if (ha) ha.innerHTML = allAreas.map((a) => '<option value="' + esc(a.name) + '">').join("");
   $("areas").innerHTML = allAreas.length ? allAreas.map((a) => '<div class="mem" data-area="' + esc(a.name) + '"><div class="row">' +
     '<b>' + esc(a.name) + '</b>' + (a.private ? '<span class="pill st-proposed">private</span>' : '') +
     '<span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +

@@ -1126,6 +1126,38 @@ describe("Agent Relay MCP tools, write modes, and isolation", () => {
 
     const ownerList = await (await w.api("/handoffs?status=open")).json() as { handoffs: { id: string }[] };
     expect(ownerList.handoffs.map((h) => h.id)).toEqual(expect.arrayContaining([ownerPrivate.id, ownerMixed.id]));
+
+    // Authorized control caller: an OAuth app explicitly granted `health` sees, creates, claims, and reads private links.
+    const trusted = await w.connect("Trusted Local Relay");
+    await w.api(`/oauth/grants/${encodeURIComponent(trusted.grantId)}/policy`, "PUT", {
+      allowed_private_areas: ["health"],
+    });
+    const trustedGuide = await callTool(w, trusted.access, "get_operating_guide");
+    expect(trustedGuide.text).toContain("Agent Relay handoffs waiting: 2 open (call list_handoffs to view)");
+    const trustedList = await callTool(w, trusted.access, "list_handoffs", { status: "open" });
+    expect(trustedList.handoffs.map((h: { id: string }) => h.id)).toEqual(expect.arrayContaining([ownerPrivate.id, ownerMixed.id]));
+    const trustedShared = trustedList.handoffs.find((h: { id: string }) => h.id === ownerMixed.id);
+    expect(trustedShared.memory_ids).toEqual([publicMem.id, privateMem.id]);
+
+    const trustedCreated = await callTool(w, trusted.access, "create_handoff", {
+      title: "Trusted private handoff",
+      body: "Follow up on lab panel.",
+      area: "health",
+    });
+    expect(trustedCreated).toMatchObject({ ok: true, status: "open" });
+    const trustedClaim = await callTool(w, trusted.access, "claim_handoff", { id: ownerPrivate.id });
+    expect(trustedClaim.ok).toBe(true);
+    const trustedDone = await callTool(w, trusted.access, "complete_handoff", {
+      id: ownerPrivate.id,
+      claim_token: trustedClaim.claim_token,
+      result: "Reviewed lab panel.",
+      memories: [{ content: "Sam schedules lab draws on Tuesday mornings.", type: "preference", area: "health" }],
+    });
+    expect(trustedDone).toMatchObject({ ok: true, status: "done" });
+    const trustedDoneList = await callTool(w, trusted.access, "list_handoffs", { status: "done" });
+    expect(trustedDoneList.handoffs.find((h: { id: string }) => h.id === ownerPrivate.id)?.result_memory_ids).toHaveLength(1);
+    const cloudDoneList = await callTool(w, cloud.access, "list_handoffs", { status: "done" });
+    expect(cloudDoneList.handoffs.map((h: { id: string }) => h.id)).not.toContain(ownerPrivate.id);
   });
 
   it("isolates to_app targeting to the matching caller, the creator, or the owner", async () => {

@@ -153,9 +153,17 @@ describe("Agent Relay vault layer", () => {
 
     const creatorList = await h.vault.listHandoffs({ status: "open" }, AGENT_A);
     expect(creatorList.handoffs.map((x: any) => x.id)).toContain(created.id);
+    // Outgoing handoff addressed to Cursor must NOT show in Claude Code's incoming default queue, guide count, or be claimable by Claude Code.
+    const creatorIncoming = await h.vault.listHandoffs({}, AGENT_A);
+    expect(creatorIncoming.handoffs.map((x: any) => x.id)).not.toContain(created.id);
+    expect(await h.vault.countVisibleHandoffs(AGENT_A)).toEqual({ open: 0, claimed_by_me: 0 });
+    expect(await h.vault.claimHandoff(created.id, AGENT_A)).toMatchObject({ ok: false, error: "not available" });
+    const creatorMine = await h.vault.listHandoffs({ status: "mine" }, AGENT_A);
+    expect(creatorMine.handoffs.map((x: any) => x.id)).toContain(created.id);
 
     const targetList = await h.vault.listHandoffs({ status: "open" }, { ...AGENT_B, client: "cursor" });
     expect(targetList.handoffs.map((x: any) => x.id)).toContain(created.id);
+    expect(await h.vault.countVisibleHandoffs({ ...AGENT_B, client: "cursor" })).toEqual({ open: 1, claimed_by_me: 0 });
 
     const ownerList = await h.vault.listHandoffs({ status: "open" }, OWNER);
     expect(ownerList.handoffs.map((x: any) => x.id)).toContain(created.id);
@@ -269,6 +277,19 @@ describe("Agent Relay vault layer", () => {
     expect(pending.status).toBe("pending");
     const agentList = await h.vault.listHandoffs({}, AGENT_A);
     expect(agentList.handoffs.map((x: any) => x.id)).not.toContain(pending.id);
+    // Creator can check its own pending handoff under status="mine", while other apps cannot.
+    const creatorMine = await h.vault.listHandoffs({ status: "mine" }, { ...AGENT_A, writeMode: "propose_only" });
+    expect(creatorMine.handoffs.map((x: any) => x.id)).toContain(pending.id);
+    const otherMine = await h.vault.listHandoffs({ status: "mine" }, AGENT_B);
+    expect(otherMine.handoffs.map((x: any) => x.id)).not.toContain(pending.id);
+
+    // Denied skill slugs are dropped on create, not persisted.
+    const withSkills = expectOk(await h.vault.createHandoff(
+      { title: "Skill filter", body: "Check skills.", skill_slugs: ["allowed-skill", "secret-skill"] },
+      { ...AGENT_A, deniedSkills: ["secret-skill"] },
+    ));
+    expect(JSON.parse((h.db.prepare(`SELECT skill_slugs FROM handoffs WHERE id = ?`).get(withSkills.id) as any).skill_slugs))
+      .toEqual(["allowed-skill"]);
 
     expect(await h.vault.createHandoff({ title: "Nope", body: "Read only." }, { ...AGENT_A, writeMode: "read_only" }))
       .toMatchObject({ ok: false });

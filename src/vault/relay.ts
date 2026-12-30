@@ -126,18 +126,45 @@ function callerClient(caller: RelayCaller): string {
   return (caller.client ?? "").trim();
 }
 
+function targetMatchesCaller(toApp: string | null, caller: RelayCaller): boolean {
+  if (!toApp) return true;
+  if (caller.isOwner) return true;
+  const client = callerClient(caller);
+  if (client && toApp.toLowerCase() === client.toLowerCase()) return true;
+  const mcpName = caller.actor.startsWith("mcp:") ? caller.actor.slice(4) : "";
+  return !!mcpName && toApp.toLowerCase() === mcpName.toLowerCase();
+}
+
 function canSeeTarget(
   row: { to_app: string | null; created_by: string; created_grant_id?: string | null; claimed_grant_id?: string | null },
   caller: RelayCaller,
 ): boolean {
-  if (!row.to_app) return true;
-  if (caller.isOwner) return true;
+  if (targetMatchesCaller(row.to_app, caller)) return true;
   if (caller.grantId && (row.created_grant_id === caller.grantId || row.claimed_grant_id === caller.grantId)) return true;
-  if (!row.created_grant_id && !caller.grantId && row.created_by === caller.actor) return true;
-  const client = callerClient(caller);
-  if (client && row.to_app.toLowerCase() === client.toLowerCase()) return true;
-  const mcpName = caller.actor.startsWith("mcp:") ? caller.actor.slice(4) : "";
-  return !!mcpName && row.to_app.toLowerCase() === mcpName.toLowerCase();
+  return !row.created_grant_id && !caller.grantId && row.created_by === caller.actor;
+}
+
+function incomingTargetSql(caller: RelayCaller, alias = ""): { clause: string; args: unknown[] } {
+  const col = (name: string) => (alias ? `${alias}.${name}` : name);
+  const parts: string[] = [];
+  const args: unknown[] = [];
+  const excl = areaExclusionSql(caller.excludeAreas, col("area"));
+  if (excl.clause) {
+    parts.push(excl.clause);
+    args.push(...excl.args);
+  }
+  if (!caller.isOwner) {
+    const client = callerClient(caller);
+    const mcpName = caller.actor.startsWith("mcp:") ? caller.actor.slice(4) : "";
+    const names = [...new Set([client, mcpName].filter(Boolean))];
+    if (names.length) {
+      parts.push(`(${col("to_app")} IS NULL OR lower(${col("to_app")}) IN (${names.map(() => "lower(?)").join(",")}))`);
+      args.push(...names);
+    } else {
+      parts.push(`${col("to_app")} IS NULL`);
+    }
+  }
+  return { clause: parts.join(" AND "), args };
 }
 
 function isHolder(row: HandoffRow, caller: RelayCaller): boolean {
@@ -389,10 +416,11 @@ export function createHandoff(
   if (mem.error) return { ok: false, error: mem.error };
   const skills = cleanIdList(input.skill_slugs, HANDOFF_SKILL_SLUGS_MAX, "skill_slugs");
   if (skills.error) return { ok: false, error: skills.error };
+  const deniedSkills = new Set((caller.deniedSkills ?? []).map((s) => s.toLowerCase()));
   const skillSlugs: string[] = [];
   for (const raw of skills.ids) {
     const slug = normalizeSkillSlug(raw);
-    if (slug) skillSlugs.push(slug);
+    if (slug && !deniedSkills.has(slug.toLowerCase())) skillSlugs.push(slug);
   }
 
   let ttl = HANDOFF_TTL_DEFAULT_DAYS;
@@ -426,22 +454,25 @@ export function createHandoff(
 /** Fast visibility-aware counts for the Operating Guide session-start hint (never returns handoff bodies). */
 export function countVisibleHandoffs(sql: SqlStorage, caller: RelayCaller): { open: number; claimed_by_me: number } {
   sweepHandoffs(sql);
-  const vis = visibilitySql(caller);
-  const extra = vis.clause ? ` AND ${vis.clause}` : "";
+  // Count only incoming open handoffs addressed to this caller (not outgoing handoffs created for another to_app).
+  const incoming = incomingTargetSql(caller);
+  const incomingExtra = incoming.clause ? ` AND ${incoming.clause}` : "";
   const open = Number(sql.exec(
-    `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'open'${extra}`,
-    ...vis.args,
+    `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'open'${incomingExtra}`,
+    ...incoming.args,
   ).one().n);
   let claimed_by_me = 0;
   if (!caller.isOwner) {
+    const vis = visibilitySql(caller);
+    const visExtra = vis.clause ? ` AND ${vis.clause}` : "";
     if (caller.grantId) {
       claimed_by_me = Number(sql.exec(
-        `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'claimed' AND claimed_grant_id = ?${extra}`,
+        `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'claimed' AND claimed_grant_id = ?${visExtra}`,
         caller.grantId, ...vis.args,
       ).one().n);
     } else {
       claimed_by_me = Number(sql.exec(
-        `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'claimed' AND claimed_grant_id IS NULL AND claimed_by = ?${extra}`,
+        `SELECT COUNT(*) AS n FROM handoffs WHERE status = 'claimed' AND claimed_grant_id IS NULL AND claimed_by = ?${visExtra}`,
         caller.actor, ...vis.args,
       ).one().n);
     }
@@ -458,14 +489,14 @@ export function listHandoffs(
   const limit = clampLimit(input.limit, HANDOFF_LIST_DEFAULT, HANDOFF_LIST_MAX);
   const where: string[] = [];
   const args: unknown[] = [];
+  const status = typeof input.status === "string" ? input.status : "";
   const vis = visibilitySql(caller);
   if (vis.clause) {
     where.push(vis.clause);
     args.push(...vis.args);
   }
-  if (!caller.isOwner) where.push(`status != 'pending'`);
+  if (!caller.isOwner && status !== "mine") where.push(`status != 'pending'`);
 
-  const status = typeof input.status === "string" ? input.status : "";
   if (status === "open" || status === "claimed" || status === "done") {
     where.push(`status = ?`);
     args.push(status);
@@ -483,12 +514,21 @@ export function listHandoffs(
     return { ok: false, error: "status must be open, claimed, done, or mine", notice: handoffNotice(caller.ownerName), handoffs: [] };
   } else if (caller.isOwner) {
     where.push(`status IN ('pending','open','claimed')`);
-  } else if (caller.grantId) {
-    where.push(`(status = 'open' OR (status = 'claimed' AND claimed_grant_id = ?))`);
-    args.push(caller.grantId);
   } else {
-    where.push(`(status = 'open' OR (status = 'claimed' AND claimed_grant_id IS NULL AND claimed_by = ?))`);
-    args.push(caller.actor);
+    // Default incoming view: open handoffs addressed to this caller (not outgoing to another app) + claims held by this caller.
+    const client = callerClient(caller);
+    const mcpName = caller.actor.startsWith("mcp:") ? caller.actor.slice(4) : "";
+    const names = [...new Set([client, mcpName].filter(Boolean))];
+    const openMatch = names.length
+      ? `(status = 'open' AND (to_app IS NULL OR lower(to_app) IN (${names.map(() => "lower(?)").join(",")})))`
+      : `(status = 'open' AND to_app IS NULL)`;
+    if (caller.grantId) {
+      where.push(`(${openMatch} OR (status = 'claimed' AND claimed_grant_id = ?))`);
+      args.push(...names, caller.grantId);
+    } else {
+      where.push(`(${openMatch} OR (status = 'claimed' AND claimed_grant_id IS NULL AND claimed_by = ?))`);
+      args.push(...names, caller.actor);
+    }
   }
 
   if (input.area !== undefined && input.area !== null && input.area !== "") {
@@ -528,7 +568,7 @@ export function claimHandoff(
   if (typeof id !== "string" || !id.trim()) return { ok: false, error: "not available" };
   sweepHandoffs(sql);
   const row = visibleHandoff(sql, id.trim(), caller);
-  if (!row || row.status !== "open") return { ok: false, error: "not available" };
+  if (!row || row.status !== "open" || !targetMatchesCaller(row.to_app, caller)) return { ok: false, error: "not available" };
 
   const token = newId("clm");
   const t = now();
